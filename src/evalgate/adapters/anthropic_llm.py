@@ -1,0 +1,242 @@
+"""LLM adapters built on the Anthropic Messages API.
+
+Both adapters request JSON constrained by a schema (``output_config.format`` with
+``type: "json_schema"``) and still validate what comes back: the schema guarantees
+shape, not that an intent the model returns is one the task defines.
+
+Authentication, permission and unknown-model errors are raised as ``FatalSystemError``:
+a wrong API key should stop the run, not be recorded as sixty failed cases. Any other
+transport error (a timeout, a 500, a rate limit that outlasted the client's retries)
+propagates as itself, and the run records it as a crash on that case.
+
+Every call reports its token usage, including calls whose output was unusable, because
+a malformed answer still costs money.
+
+The client is injected so tests can pass a fake; nothing here imports ``anthropic``.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from typing import Any, Protocol
+
+from evalgate.domain.models import INTENTS, Prediction, Usage, Verdict, Winner
+from evalgate.ports import FatalSystemError
+
+DEFAULT_MODEL = "claude-haiku-5-5"
+
+_CLASSIFY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "intent": {"type": "string", "enum": list(INTENTS)},
+        "order_number": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+    },
+    "required": ["intent", "order_number"],
+    "additionalProperties": False,
+}
+
+_GRADE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "reasoning": {"type": "string"},
+        "verdict": {"type": "string", "enum": ["pass", "fail", "unknown"]},
+    },
+    "required": ["reasoning", "verdict"],
+    "additionalProperties": False,
+}
+
+_COMPARE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "reasoning": {"type": "string"},
+        "winner": {"type": "string", "enum": ["first", "second", "tie"]},
+    },
+    "required": ["reasoning", "winner"],
+    "additionalProperties": False,
+}
+
+
+class MessagesClient(Protocol):
+    """The slice of the Anthropic client these adapters use."""
+
+    @property
+    def messages(self) -> Any:
+        """Object exposing ``create(**kwargs)``."""
+        ...
+
+
+class MalformedOutputError(ValueError):
+    """The model's reply was not the JSON object the schema asked for."""
+
+    def __init__(self, message: str, usage: Usage | None = None) -> None:
+        super().__init__(message)
+        self.usage = usage or Usage()
+
+
+# Errors that mean every later call will fail the same way. Matched by class name so
+# this module never imports ``anthropic``.
+FATAL_ERRORS: frozenset[str] = frozenset(
+    {"AuthenticationError", "PermissionDeniedError", "NotFoundError"}
+)
+
+
+def _usage_of(response: Any, model: str) -> Usage:
+    raw = getattr(response, "usage", None)
+    return Usage(
+        calls=1,
+        input_tokens=int(getattr(raw, "input_tokens", 0) or 0),
+        output_tokens=int(getattr(raw, "output_tokens", 0) or 0),
+        model=model,
+    )
+
+
+def _structured_call(
+    client: MessagesClient,
+    *,
+    model: str,
+    system: str,
+    user: str,
+    schema: dict[str, Any],
+    max_tokens: int,
+) -> tuple[dict[str, Any], Usage]:
+    try:
+        response = client.messages.create(
+            model=model,
+            max_tokens=max_tokens,
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            output_config={"format": {"type": "json_schema", "schema": schema}},
+        )
+    except Exception as exc:
+        if type(exc).__name__ in FATAL_ERRORS:
+            raise FatalSystemError(f"{type(exc).__name__}: {exc}") from exc
+        raise
+    usage = _usage_of(response, model)
+    text = next(
+        (block.text for block in response.content if getattr(block, "type", None) == "text"),
+        None,
+    )
+    if text is None:
+        raise MalformedOutputError("response has no text block", usage)
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise MalformedOutputError(f"response is not JSON ({exc.msg})", usage) from exc
+    if not isinstance(parsed, dict):
+        raise MalformedOutputError("response JSON is not an object", usage)
+    return parsed, usage
+
+
+class AnthropicSystem:
+    """Classify an email with an LLM. The system prompt is a file under ``prompts/``."""
+
+    def __init__(self, client: MessagesClient, prompt: str, model: str = DEFAULT_MODEL) -> None:
+        self._client = client
+        self._prompt = prompt
+        self._model = model
+        self.model = model
+        self.name = f"anthropic:{model}"
+
+    def predict(self, case_id: str, text: str) -> Prediction:
+        """Return the model's label, or a failed prediction if its output is unusable."""
+        try:
+            parsed, usage = _structured_call(
+                self._client,
+                model=self._model,
+                system=self._prompt,
+                user=f"<email>\n{text}\n</email>",
+                schema=_CLASSIFY_SCHEMA,
+                max_tokens=200,
+            )
+        except MalformedOutputError as exc:
+            return Prediction(intent=None, order_number=None, error=str(exc), usage=exc.usage)
+        intent = parsed.get("intent")
+        order_number = parsed.get("order_number")
+        if intent not in INTENTS:
+            return Prediction(
+                intent=None, order_number=None, error=f"unknown intent {intent!r}", usage=usage
+            )
+        if order_number is not None and not isinstance(order_number, str):
+            return Prediction(
+                intent=intent, order_number=None, error="order_number is not text", usage=usage
+            )
+        return Prediction(intent=intent, order_number=order_number, usage=usage)
+
+
+class AnthropicJudge:
+    """Grade and compare reply drafts with an LLM against the written rubric."""
+
+    def __init__(
+        self,
+        client: MessagesClient,
+        grade_prompt: str,
+        compare_prompt: str,
+        model: str = DEFAULT_MODEL,
+    ) -> None:
+        self._client = client
+        self._grade_prompt = grade_prompt
+        self._compare_prompt = compare_prompt
+        self._model = model
+        self.model = model
+        self.name = f"anthropic:{model}"
+        # Judge spend is tracked here because the Judge port returns bare verdicts.
+        self.usage = Usage(model=model)
+        self._lock = threading.Lock()
+
+    def _add(self, usage: Usage) -> None:
+        with self._lock:
+            self.usage = Usage(
+                calls=self.usage.calls + usage.calls,
+                input_tokens=self.usage.input_tokens + usage.input_tokens,
+                output_tokens=self.usage.output_tokens + usage.output_tokens,
+                model=self._model,
+            )
+
+    def grade(self, email: str, draft: str) -> Verdict:
+        """Return pass, fail or unknown. Unusable output is reported as unknown."""
+        try:
+            parsed, usage = _structured_call(
+                self._client,
+                model=self._model,
+                system=self._grade_prompt,
+                user=f"<email>\n{email}\n</email>\n<draft>\n{draft}\n</draft>",
+                schema=_GRADE_SCHEMA,
+                max_tokens=600,
+            )
+        except MalformedOutputError as exc:
+            self._add(exc.usage)
+            return "unknown"
+        self._add(usage)
+        verdict = parsed.get("verdict")
+        if verdict == "pass":
+            return "pass"
+        if verdict == "fail":
+            return "fail"
+        return "unknown"
+
+    def compare(self, email: str, first: str, second: str) -> Winner:
+        """Return which draft is better. Unusable output is reported as a tie."""
+        try:
+            parsed, usage = _structured_call(
+                self._client,
+                model=self._model,
+                system=self._compare_prompt,
+                user=(
+                    f"<email>\n{email}\n</email>\n"
+                    f"<first_draft>\n{first}\n</first_draft>\n"
+                    f"<second_draft>\n{second}\n</second_draft>"
+                ),
+                schema=_COMPARE_SCHEMA,
+                max_tokens=600,
+            )
+        except MalformedOutputError as exc:
+            self._add(exc.usage)
+            return "tie"
+        self._add(usage)
+        winner = parsed.get("winner")
+        if winner == "first":
+            return "first"
+        if winner == "second":
+            return "second"
+        return "tie"

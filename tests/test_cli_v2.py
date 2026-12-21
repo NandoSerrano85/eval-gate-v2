@@ -1,0 +1,264 @@
+"""End-to-end tests of the v2 commands and flags, over the committed data."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from evalgate.cli import EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, load_pricing, main
+
+
+@pytest.fixture
+def in_repo(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.chdir(root)
+    return root
+
+
+def _run(tmp_path: Path, name: str, *extra: str) -> Path:
+    out = tmp_path / f"{name}.jsonl"
+    assert main(["run", "--out", str(out), *extra]) == EXIT_OK
+    return out
+
+
+def test_run_writes_a_manifest(in_repo: Path, tmp_path: Path) -> None:
+    _run(tmp_path, "base")
+    data = json.loads((tmp_path / "base.manifest.json").read_text())
+    assert data["cases"] == 60
+    assert data["system"] == "rules"
+    assert len(data["golden_sha256"]) == 64
+
+
+def test_simulated_repeats_report_spread_and_crashes(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _run(
+        tmp_path,
+        "sim",
+        "--repeats",
+        "3",
+        "--workers",
+        "4",
+        "--simulate-flip-rate",
+        "0.1",
+        "--simulate-crash-rate",
+        "0.05",
+        "--seed",
+        "1",
+    )
+    assert len(out.read_text().splitlines()) == 180
+    printed = capsys.readouterr().out
+    assert "Runs: 3." in printed
+    assert "Repeats: 3 runs of 60 cases" in printed
+    assert "Crashes and timeouts:" in printed
+
+
+def test_gate_blocks_flaky_simulated_candidate(in_repo: Path, tmp_path: Path) -> None:
+    base = _run(tmp_path, "base")
+    cand = _run(tmp_path, "cand", "--repeats", "3", "--simulate-flip-rate", "0.2")
+    assert main(["gate", "--baseline", str(base), "--candidate", str(cand)]) == EXIT_BLOCKED
+
+
+def test_cost_demo_blocks(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    small = _run(
+        tmp_path,
+        "small",
+        "--system",
+        "recorded",
+        "--recorded",
+        "examples/recorded/small_model.jsonl",
+    )
+    large = _run(
+        tmp_path,
+        "large",
+        "--system",
+        "recorded",
+        "--recorded",
+        "examples/recorded/large_model.jsonl",
+    )
+    capsys.readouterr()
+    assert main(["gate", "--baseline", str(small), "--candidate", str(large)]) == EXIT_BLOCKED
+    out = capsys.readouterr().out
+    assert "mean cost per case rose 400%" in out
+    assert "| Candidate | 60 |" in out
+
+
+def test_summarize_reprints_a_results_file(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _run(tmp_path, "base")
+    capsys.readouterr()
+    report = tmp_path / "s.md"
+    assert main(["summarize", "--results", str(out), "--report", str(report)]) == EXIT_OK
+    assert "Failures by category" in report.read_text()
+
+
+def test_verify_passes_an_honest_file_and_blocks_a_tampered_one(
+    in_repo: Path, tmp_path: Path
+) -> None:
+    out = _run(tmp_path, "base")
+    assert main(["verify", "--results", str(out)]) == EXIT_OK
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    for row in rows:
+        if not row["passed"]:
+            row["intent_ok"] = True
+            break
+    out.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    report = tmp_path / "verify.md"
+    code = main(["verify", "--results", str(out), "--no-rerun", "--report", str(report)])
+    assert code == EXIT_BLOCKED
+    assert "## Verify: FAILED" in report.read_text()
+
+
+def test_verify_blocks_when_the_system_changed(in_repo: Path, tmp_path: Path) -> None:
+    out = _run(tmp_path, "base")
+    code = main(
+        [
+            "verify",
+            "--results",
+            str(out),
+            "--rules-config",
+            "examples/broken_rules.toml",
+            "--sample",
+            "60",
+        ]
+    )
+    assert code == EXIT_BLOCKED
+
+
+def test_verify_refuses_a_changed_golden_set(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = _run(tmp_path, "base")
+    golden = tmp_path / "golden.jsonl"
+    golden.write_text((in_repo / "data/golden.jsonl").read_text() + "\n")
+    assert main(["verify", "--results", str(out), "--golden", str(golden)]) == EXIT_ERROR
+    assert "changed since this run" in capsys.readouterr().err
+
+
+def test_verify_can_require_a_manifest(in_repo: Path, tmp_path: Path) -> None:
+    out = _run(tmp_path, "base")
+    (tmp_path / "base.manifest.json").unlink()
+    assert main(["verify", "--results", str(out)]) == EXIT_OK
+    assert main(["verify", "--results", str(out), "--require-manifest"]) == EXIT_ERROR
+
+
+def test_grade_replies(in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    report = tmp_path / "hybrid.md"
+    assert main(["grade-replies", "--report", str(report)]) == EXIT_OK
+    text = report.read_text()
+    assert "Decided by code checks alone:" in text
+    assert "Hybrid-human agreement:" in text
+
+
+def test_grade_replies_refuses_a_same_family_judge(
+    in_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = main(
+        [
+            "grade-replies",
+            "--judge",
+            "anthropic",
+            "--model",
+            "claude-haiku-5-5",
+            "--system-model",
+            "claude-opus-5-5",
+        ]
+    )
+    assert code == EXIT_ERROR
+    assert "same model or family" in capsys.readouterr().err
+
+
+def test_calibrate_reports_the_verbosity_probe(
+    in_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["calibrate"]) == EXIT_OK
+    assert "Verbosity probe" in capsys.readouterr().out
+    assert main(["calibrate", "--no-verbosity-probe"]) == EXIT_OK
+    assert "Verbosity probe" not in capsys.readouterr().out
+
+
+def test_unpriced_model_is_a_clear_error(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policy = tmp_path / "policy.toml"
+    policy.write_text("[gate]\n")
+    args = [
+        "run",
+        "--system",
+        "recorded",
+        "--recorded",
+        "examples/recorded/small_model.jsonl",
+        "--policy",
+        str(policy),
+        "--out",
+        str(tmp_path / "x.jsonl"),
+    ]
+    assert main(args) == EXIT_ERROR
+    assert "no price for model 'demo-small'" in capsys.readouterr().err
+    assert main([*args, "--allow-unpriced"]) == EXIT_OK
+
+
+def test_load_pricing(tmp_path: Path) -> None:
+    assert load_pricing(tmp_path / "missing.toml") == {}
+    bad = tmp_path / "bad.toml"
+    bad.write_text('[pricing."m"]\ninput_per_mtok = -1\noutput_per_mtok = 1\n')
+    with pytest.raises(Exception, match="invalid pricing"):
+        load_pricing(bad)
+
+
+def test_bad_simulation_rate_is_a_usage_error(in_repo: Path, tmp_path: Path) -> None:
+    args = ["run", "--simulate-flip-rate", "2", "--out", str(tmp_path / "x.jsonl")]
+    assert main(args) == EXIT_ERROR
+
+
+def test_repeats_must_be_positive(in_repo: Path) -> None:
+    with pytest.raises(SystemExit):
+        main(["run", "--repeats", "0"])
+
+
+def test_all_six_charts_render(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("matplotlib")
+    base = _run(tmp_path, "base")
+    cand = _run(tmp_path, "cand", "--rules-config", "examples/broken_rules.toml")
+    flaky = _run(tmp_path, "flaky", "--repeats", "3", "--simulate-flip-rate", "0.1")
+    small = _run(
+        tmp_path,
+        "small",
+        "--system",
+        "recorded",
+        "--recorded",
+        "examples/recorded/small_model.jsonl",
+    )
+    out = tmp_path / "img"
+    code = main(
+        [
+            "charts",
+            "--baseline",
+            str(base),
+            "--candidate",
+            str(cand),
+            "--outdir",
+            str(out),
+            "--repeats-run",
+            str(flaky),
+            "--cost-runs",
+            str(base),
+            str(small),
+        ]
+    )
+    assert code == EXIT_OK
+    assert "wrote 6 charts" in capsys.readouterr().out
+    assert sorted(p.name for p in out.iterdir()) == [
+        "blocked-change.png",
+        "failure-categories.png",
+        "interval-width.png",
+        "pass-rate-by-intent.png",
+        "repeat-spread.png",
+        "score-vs-cost.png",
+    ]

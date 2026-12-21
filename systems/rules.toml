@@ -1,0 +1,32 @@
+# The offline system under test: a keyword-rule classifier.
+#
+# This file plays the role a prompt plays for an LLM system. A pull request that edits
+# it is evaluated by the gate against the version on the base branch.
+#
+# Scoring: each intent scores one point per keyword found (matched at a word start,
+# case-insensitive). The highest score wins; ties go to the intent listed first in
+# `priority`; no hits at all means `default_intent`.
+
+default_intent = "other"
+priority = ["refund", "reprint_request", "artwork_problem", "order_status"]
+
+[order_number]
+# Tried in order; the first match wins. Each pattern has exactly one capture group.
+patterns = [
+  # A five-digit number introduced by "order", "#" or "no."
+  '(?:order|#|no\.)\s*(?:number|no\.?)?\s*(?:is)?\s*#?\s*(\d{5})\b',
+  # Fallback: any standalone five-digit number.
+  '\b(\d{5})\b',
+]
+
+[intents.refund]
+keywords = ["refund", "money back", "charged", "charge", "return", "cancel", "dispute", "credit"]
+
+[intents.reprint_request]
+keywords = ["reprint", "redo", "redone", "remade", "replacement", "print it again", "new set", "missing ones"]
+
+[intents.artwork_problem]
+keywords = ["file", "proof", "design", "png", "jpg", "mockup", "art", "resolution", "font", "preview"]
+
+[intents.order_status]
+keywords = ["tracking", "shipped", "ship", "where is", "arrive", "eta", "update", "status", "delivered", "confirm"]

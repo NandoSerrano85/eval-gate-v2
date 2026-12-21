@@ -1,0 +1,94 @@
+"""Integrity checks on the committed data, prompts and README."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+from evalgate.adapters.jsonl import load_calibration, load_cases
+from evalgate.domain.models import INTENTS
+
+
+def test_golden_set_shape(root: Path) -> None:
+    cases = load_cases(root / "data/golden.jsonl")
+    assert len(cases) == 60
+    counts = Counter(case.intent for case in cases)
+    assert set(counts) == set(INTENTS)
+    assert min(counts.values()) >= 10, "every intent needs enough cases to say anything about it"
+    assert len({case.text for case in cases}) == 60, "no duplicated emails"
+    assert sum(case.order_number is None for case in cases) >= 10, (
+        "'no order number' must be tested"
+    )
+
+
+def test_golden_order_numbers_appear_in_the_email(root: Path) -> None:
+    for case in load_cases(root / "data/golden.jsonl"):
+        if case.order_number is not None:
+            assert re.fullmatch(r"\d{5}", case.order_number), case.id
+            assert case.order_number in case.text, case.id
+
+
+def test_calibration_set_shape(root: Path) -> None:
+    items = load_calibration(root / "data/calibration.jsonl")
+    assert len(items) == 30
+    pairs = Counter(item.pair for item in items)
+    assert len(pairs) == 15
+    assert set(pairs.values()) == {2}
+    for pair in pairs:
+        labels = sorted(item.human_label for item in items if item.pair == pair)
+        emails = {item.email for item in items if item.pair == pair}
+        assert labels == ["fail", "pass"], pair
+        assert len(emails) == 1, pair
+
+
+def test_calibration_emails_come_from_the_golden_set(root: Path) -> None:
+    golden = {case.text for case in load_cases(root / "data/golden.jsonl")}
+    assert {item.email for item in load_calibration(root / "data/calibration.jsonl")} <= golden
+
+
+def test_no_contact_details_in_data(root: Path) -> None:
+    # The data is synthetic. This guards against real customer text being pasted in later.
+    email_address = re.compile(r"[\w.+-]+@[\w-]+\.\w+")
+    phone = re.compile(r"\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b")
+    for name in ("golden.jsonl", "calibration.jsonl"):
+        text = (root / "data" / name).read_text()
+        assert not email_address.search(text), name
+        assert not phone.search(text), name
+
+
+def test_judge_prompts_carry_the_rubric_verbatim(root: Path) -> None:
+    rubric = (root / "prompts/rubric.md").read_text().split("\n", 2)[2].strip()
+    for name in ("judge_grade.md", "judge_compare.md"):
+        assert rubric in (root / "prompts" / name).read_text(), name
+
+
+def test_classifier_prompt_names_every_intent(root: Path) -> None:
+    prompt = (root / "prompts/classify.md").read_text()
+    for intent in INTENTS:
+        assert f"- {intent}:" in prompt
+
+
+def test_readme_results_match_the_code(root: Path) -> None:
+    done = subprocess.run(
+        [sys.executable, "scripts/sync_readme.py", "--check"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_no_secrets_committed(root: Path) -> None:
+    key_like = re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}")
+    tracked = subprocess.run(
+        ["git", "ls-files"], cwd=root, capture_output=True, text=True, check=False
+    )
+    for relative in tracked.stdout.split():
+        path = root / relative
+        if path.suffix in {".png"} or not path.is_file():
+            continue
+        assert not key_like.search(path.read_text(errors="ignore")), relative

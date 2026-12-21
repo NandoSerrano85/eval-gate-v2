@@ -1,0 +1,60 @@
+{"id": "g001", "text": "Hi, I placed order #48213 last Tuesday and haven't gotten a tracking number yet. Can you tell me when it ships? Thanks, Dana", "intent": "order_status", "order_number": "48213"}
+{"id": "g002", "text": "Where is my order? It's been 9 days. Order 51907.", "intent": "order_status", "order_number": "51907"}
+{"id": "g003", "text": "Hello, tracking for 47002 says label created but nothing has moved since the 3rd. Is it actually on the way?", "intent": "order_status", "order_number": "47002"}
+{"id": "g004", "text": "Quick question - do you know if my gang sheets went out yet? I need them for a market on Saturday. - Priya", "intent": "order_status", "order_number": null}
+{"id": "g005", "text": "Order #50118: the site says 'in production' for four days now. Is that normal? Just want an ETA.", "intent": "order_status", "order_number": "50118"}
+{"id": "g006", "text": "Hey, I ordered 25 cup wraps (order 49350) and paid for 2 day shipping. Any update?", "intent": "order_status", "order_number": "49350"}
+{"id": "g007", "text": "Can you confirm that order no. 52244 was received? I never got a confirmation email.", "intent": "order_status", "order_number": "52244"}
+{"id": "g008", "text": "My package was supposed to arrive yesterday according to USPS. My zip is 33065 in case that helps. Order number is 46689.", "intent": "order_status", "order_number": "46689"}
+{"id": "g009", "text": "Has #51020 shipped? Sorry to bug you again.", "intent": "order_status", "order_number": "51020"}
+{"id": "g010", "text": "I'm leaving town on the 18th. Will order 50873 get here before then or should I change the address?", "intent": "order_status", "order_number": "50873"}
+{"id": "g011", "text": "Hi there! Ordered on Dec 1 and still nothing. I can't find my order number but the email on the account is the one I'm writing from.", "intent": "order_status", "order_number": null}
+{"id": "g012", "text": "Tracking shows delivered but there's nothing at my door. Order 47755.", "intent": "order_status", "order_number": "47755"}
+{"id": "g013", "text": "Following up on my message from Monday about 48801. Still no reply and still no tracking.", "intent": "order_status", "order_number": "48801"}
+{"id": "g014", "text": "The file I uploaded for order #49912 has a white box around the logo. Can you remove the background before printing?", "intent": "artwork_problem", "order_number": "49912"}
+{"id": "g015", "text": "I just realized I sent the wrong PNG for order 50440. Can I swap the file before it prints?", "intent": "artwork_problem", "order_number": "50440"}
+{"id": "g016", "text": "Your uploader keeps rejecting my design, says resolution too low. It's 300 dpi. What am I doing wrong?", "intent": "artwork_problem", "order_number": null}
+{"id": "g017", "text": "Proof for 51333 looks pixelated on the left side. Please don't print until I send a new version.", "intent": "artwork_problem", "order_number": "51333"}
+{"id": "g018", "text": "Colors on the preview look way more orange than my file. Order 47418. Is that just the screen or will it print like that?", "intent": "artwork_problem", "order_number": "47418"}
+{"id": "g019", "text": "Hi, can someone check whether my art is big enough for an 11 inch print? Haven't ordered yet.", "intent": "artwork_problem", "order_number": null}
+{"id": "g020", "text": "The mockup shows my text cut off at the bottom edge. Order #50291. I need the full phrase visible.", "intent": "artwork_problem", "order_number": "50291"}
+{"id": "g021", "text": "I uploaded a JPG by mistake instead of the transparent PNG, order 52007, sorry! Attaching the right one.", "intent": "artwork_problem", "order_number": "52007"}
+{"id": "g022", "text": "For order 48560 the design is mirrored in the proof. It's for DTF so maybe that's on purpose? Please confirm.", "intent": "artwork_problem", "order_number": "48560"}
+{"id": "g023", "text": "Can you thicken the outline on the sticker art for 49077? The thin lines might not cut well.", "intent": "artwork_problem", "order_number": "49077"}
+{"id": "g024", "text": "There's a typo in my design - it says 'Congradulations'. Order 51642 hasn't printed yet I hope. Can I fix it?", "intent": "artwork_problem", "order_number": "51642"}
+{"id": "g025", "text": "Spot white layer question: my file for #50730 has semi transparent shadows. Will those print or do I need to flatten them?", "intent": "artwork_problem", "order_number": "50730"}
+{"id": "g026", "text": "the proof you sent has the wrong font. i used Bebas and it shows Arial. 47893", "intent": "artwork_problem", "order_number": "47893"}
+{"id": "g027", "text": "Order #48330 arrived but three of the transfers have a line through them. Can you reprint those three?", "intent": "reprint_request", "order_number": "48330"}
+{"id": "g028", "text": "The stickers from order 50955 came out blurry. I'd like them redone please, not a refund.", "intent": "reprint_request", "order_number": "50955"}
+{"id": "g029", "text": "Half my cup wraps peeled when I applied them. Order 49488. Can you send replacements?", "intent": "reprint_request", "order_number": "49488"}
+{"id": "g030", "text": "Received 46921 today, and the colors are completely off from the proof I approved. Please print it again.", "intent": "reprint_request", "order_number": "46921"}
+{"id": "g031", "text": "You sent me someone else's designs. Order 51478. I need mine printed and shipped asap.", "intent": "reprint_request", "order_number": "51478"}
+{"id": "g032", "text": "Package was crushed and the sheets are creased down the middle, order 50066. Can I get a new set?", "intent": "reprint_request", "order_number": "50066"}
+{"id": "g033", "text": "Missing 4 of the 20 decals I ordered (order 47240). Please send the missing ones.", "intent": "reprint_request", "order_number": "47240"}
+{"id": "g034", "text": "The white ink is cracked on every transfer in order #52119. I pressed at 300 for 15 seconds like your instructions say. Need these remade.", "intent": "reprint_request", "order_number": "52119"}
+{"id": "g035", "text": "Hi, wrong size printed. I ordered 3 inch and got 2 inch. Order 48774. Please redo at the right size.", "intent": "reprint_request", "order_number": "48774"}
+{"id": "g036", "text": "Is it possible to get a redo? The cut lines are off center on all of them. I don't have the order number handy.", "intent": "reprint_request", "order_number": null}
+{"id": "g037", "text": "Transfers from 49805 won't stick, tried three shirts. I think the batch is bad. Replacement?", "intent": "reprint_request", "order_number": "49805"}
+{"id": "g038", "text": "I'd like a refund for order #47366. It arrived two weeks late and I missed my event.", "intent": "refund", "order_number": "47366"}
+{"id": "g039", "text": "Please cancel order 51811 and return my money, I ordered the wrong thing.", "intent": "refund", "order_number": "51811"}
+{"id": "g040", "text": "I was charged twice for order 50497. Please refund the duplicate charge.", "intent": "refund", "order_number": "50497"}
+{"id": "g041", "text": "The print quality on 48092 is terrible and I don't want a reprint. I want my money back.", "intent": "refund", "order_number": "48092"}
+{"id": "g042", "text": "Can I return unused transfers? Order 46540. They're still sealed.", "intent": "refund", "order_number": "46540"}
+{"id": "g043", "text": "Never received my order and it's been a month. At this point just refund me. #49133", "intent": "refund", "order_number": "49133"}
+{"id": "g044", "text": "I cancelled within 10 minutes of ordering but still see the charge of $84.50 on my card. Order 52301.", "intent": "refund", "order_number": "52301"}
+{"id": "g045", "text": "Shipping was supposed to be free over $75 but I was charged $9. Can I get that back? Order 50648.", "intent": "refund", "order_number": "50648"}
+{"id": "g046", "text": "Hello, I'd like to dispute the charge unless you can refund order 47981. The stickers are not what I ordered.", "intent": "refund", "order_number": "47981"}
+{"id": "g047", "text": "Refund status? You said 5-7 business days on the 2nd. Order 49620.", "intent": "refund", "order_number": "49620"}
+{"id": "g048", "text": "I don't have my order number but I need my money back for the mug wraps that never showed up. Name on the order is J. Alvarez.", "intent": "refund", "order_number": null}
+{"id": "g049", "text": "Could you credit me for the 2 damaged sheets instead of reprinting? Order 51266.", "intent": "refund", "order_number": "51266"}
+{"id": "g050", "text": "Do you offer wholesale pricing for orders over 500 transfers?", "intent": "other", "order_number": null}
+{"id": "g051", "text": "What temperature and time should I press your DTF transfers at?", "intent": "other", "order_number": null}
+{"id": "g052", "text": "Can I change the shipping address on order 50384? I moved last week.", "intent": "other", "order_number": "50384"}
+{"id": "g053", "text": "Do you ship to Canada, and how long does it take?", "intent": "other", "order_number": null}
+{"id": "g054", "text": "I need a copy of the invoice for order #48655 for my taxes.", "intent": "other", "order_number": "48655"}
+{"id": "g055", "text": "Hi! Love the stickers. Do you make holographic ones?", "intent": "other", "order_number": null}
+{"id": "g056", "text": "Please remove me from your mailing list.", "intent": "other", "order_number": null}
+{"id": "g057", "text": "Are you hiring? I have 4 years of heat press experience.", "intent": "other", "order_number": null}
+{"id": "g058", "text": "My gang sheet builder file won't save, it spins forever after I add the 12th image.", "intent": "other", "order_number": null}
+{"id": "g059", "text": "Same order as last month please! Can you run 50212 again, exact same files?", "intent": "other", "order_number": "50212"}
+{"id": "g060", "text": "What's your turnaround time for a rush order of 100 UV DTF wraps? Need them by the 22nd.", "intent": "other", "order_number": null}

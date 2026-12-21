@@ -1,0 +1,34 @@
+# Gate policy. Reviewed like code: changing a threshold is a pull request.
+# In CI the policy is read from the BASE branch, so a pull request cannot loosen the
+# thresholds it is judged by.
+[gate]
+# Hard floor on the share of cases that pass every code grader (one verdict per case,
+# by majority vote when there are repeats).
+min_pass_rate = 0.80
+# Largest drop from the baseline (in pass-rate points, 0.05 = 5 points) allowed without blocking.
+max_drop = 0.05
+# A smaller drop still blocks when the paired exact McNemar test gives p below alpha.
+alpha = 0.05
+# Share of case runs that may crash or time out before the gate blocks on its own.
+max_crash_rate = 0.05
+# With --repeats >= 2: share of cases allowed to change verdict between runs.
+max_flaky_share = 0.10
+# Largest relative rise in mean cost per case (0.25 = 25%) allowed without a
+# significant rise in pass rate to pay for it.
+max_cost_increase = 0.25
+# Hard ceiling on mean cost per case, in US dollars. 0 turns it off.
+max_cost_per_case = 0.0
+
+# Prices in US dollars per million tokens, keyed by the model id an adapter reports.
+#
+# PLACEHOLDERS. These numbers are made up for the offline demo so the cost columns have
+# something to multiply. They are NOT the provider's prices. Before an online run, replace
+# them with the prices on your own account, and add a row for every model you call: a run
+# that calls a model with no price stops rather than reporting its cost as zero.
+[pricing."demo-small"]
+input_per_mtok = 1.00
+output_per_mtok = 5.00
+
+[pricing."demo-large"]
+input_per_mtok = 5.00
+output_per_mtok = 25.00

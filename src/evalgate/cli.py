@@ -1,0 +1,495 @@
+"""Command line entry point and composition root: the only module that wires adapters to ports.
+
+Exit codes: 0 success, 1 the gate blocked the change (or ``verify`` found a problem),
+2 a usage, configuration or data error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tomllib
+from collections.abc import Sequence
+from pathlib import Path
+
+from evalgate.adapters import manifest, reporting
+from evalgate.adapters.anthropic_llm import DEFAULT_MODEL, AnthropicJudge, AnthropicSystem
+from evalgate.adapters.heuristic_judge import HeuristicJudge
+from evalgate.adapters.jsonl import (
+    DataError,
+    load_calibration,
+    load_cases,
+    load_predictions,
+    load_results,
+    save_results,
+)
+from evalgate.adapters.recorded import RecordedSystem
+from evalgate.adapters.rules import RulesConfigError, RulesSystem, load_rules
+from evalgate.adapters.simulated import FaultInjectingSystem
+from evalgate.adapters.standin_judge import StandInJudge
+from evalgate.app import CalibrationError, run_calibration, run_eval, run_verify
+from evalgate.domain.bias import self_preference
+from evalgate.domain.cost import Price, PricingError, summarize_cost
+from evalgate.domain.gate import GateError, GatePolicy, decide, pass_rate
+from evalgate.domain.hybrid import grade_hybrid
+from evalgate.domain.repeats import RepeatError, majority_vote, summarize_repeats
+from evalgate.domain.taxonomy import CATEGORIES, breakdown
+from evalgate.ports import FatalSystemError, Judge, TaskSystem
+
+EXIT_OK = 0
+EXIT_BLOCKED = 1
+EXIT_ERROR = 2
+
+
+class CliError(Exception):
+    """A problem the user can fix; printed without a traceback."""
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CliError(f"{path}: cannot read file ({exc.strerror})") from exc
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _anthropic_client() -> object:
+    try:
+        import anthropic
+    except ImportError as exc:
+        raise CliError("the LLM adapters need the 'llm' extra: pip install -e '.[llm]'") from exc
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise CliError(
+            "ANTHROPIC_API_KEY is not set; online runs read the key from the environment"
+        )
+    return anthropic.Anthropic()
+
+
+def _model(args: argparse.Namespace) -> str:
+    return str(args.model or os.environ.get("EVALGATE_MODEL") or DEFAULT_MODEL)
+
+
+def _base_system(args: argparse.Namespace) -> TaskSystem:
+    if args.system == "rules":
+        return RulesSystem(load_rules(Path(args.rules_config)))
+    if args.system == "recorded":
+        if not args.recorded:
+            raise CliError("--system recorded needs --recorded PATH")
+        return RecordedSystem(load_predictions(Path(args.recorded)))
+    prompt = _read_text(Path(args.prompt))
+    return AnthropicSystem(_anthropic_client(), prompt, _model(args))  # type: ignore[arg-type]
+
+
+def _build_system(args: argparse.Namespace) -> TaskSystem:
+    system = _base_system(args)
+    flip = getattr(args, "simulate_flip_rate", 0.0) or 0.0
+    crash = getattr(args, "simulate_crash_rate", 0.0) or 0.0
+    if flip or crash:
+        try:
+            system = FaultInjectingSystem(
+                system, flip_rate=flip, crash_rate=crash, seed=getattr(args, "seed", 0)
+            )
+        except ValueError as exc:
+            raise CliError(str(exc)) from exc
+    return system
+
+
+def _config_path(args: argparse.Namespace) -> Path | None:
+    if args.system == "rules":
+        return Path(args.rules_config)
+    if args.system == "recorded":
+        return Path(args.recorded) if args.recorded else None
+    return Path(args.prompt)
+
+
+def _system_model(args: argparse.Namespace) -> str | None:
+    return _model(args) if args.system == "anthropic" else None
+
+
+def _build_judge(args: argparse.Namespace) -> Judge:
+    if args.judge == "heuristic":
+        return HeuristicJudge()
+    if args.judge == "standin":
+        return StandInJudge()
+    prompts = Path(args.prompts_dir)
+    return AnthropicJudge(
+        _anthropic_client(),  # type: ignore[arg-type]
+        _read_text(prompts / "judge_grade.md"),
+        _read_text(prompts / "judge_compare.md"),
+        _model(args),
+    )
+
+
+def load_policy(path: Path) -> GatePolicy:
+    """Read the ``[gate]`` table of a policy file; a missing file means the defaults.
+
+    Raises:
+        CliError: if the file is not valid TOML or a threshold is out of range.
+    """
+    if not path.exists():
+        return GatePolicy()
+    try:
+        table = tomllib.loads(_read_text(path)).get("gate", {})
+        return GatePolicy(**table)
+    except (tomllib.TOMLDecodeError, TypeError, ValueError) as exc:
+        raise CliError(f"{path}: invalid gate policy ({exc})") from exc
+
+
+def load_pricing(path: Path) -> dict[str, Price]:
+    """Read the ``[pricing]`` table: ``[pricing."model-id"]`` with two prices each.
+
+    Raises:
+        CliError: if the table is malformed or a price is negative.
+    """
+    if not path.exists():
+        return {}
+    try:
+        table = tomllib.loads(_read_text(path)).get("pricing", {})
+        return {model: Price(**prices) for model, prices in table.items()}
+    except (tomllib.TOMLDecodeError, TypeError, ValueError) as exc:
+        raise CliError(f"{path}: invalid pricing table ({exc})") from exc
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    system = _build_system(args)
+    golden = Path(args.golden)
+    cases = load_cases(golden)
+    results = run_eval(
+        system,
+        cases,
+        repeats=args.repeats,
+        workers=args.workers,
+        timeout_s=args.timeout_s,
+        pricing=load_pricing(Path(args.policy)),
+        strict_pricing=not args.allow_unpriced,
+    )
+    out = Path(args.out)
+    save_results(out, results)
+    manifest.save(
+        manifest.manifest_path(out),
+        manifest.build(
+            system=system.name,
+            golden=golden,
+            config=_config_path(args),
+            repeats=args.repeats,
+            cases=len(cases),
+        ),
+    )
+    summary = reporting.run_summary(system.name, results)
+    if args.summary:
+        _write_text(Path(args.summary), summary)
+    print(summary, end="")
+    return EXIT_OK
+
+
+def _cmd_gate(args: argparse.Namespace) -> int:
+    policy = load_policy(Path(args.policy))
+    candidate = load_results(Path(args.candidate))
+    baseline = load_results(Path(args.baseline)) if args.baseline else None
+    decision = decide(candidate, baseline, policy)
+    report = reporting.gate_report(decision)
+    if args.report:
+        _write_text(Path(args.report), report)
+    print(report, end="")
+    return EXIT_OK if decision.passed else EXIT_BLOCKED
+
+
+def _cmd_summarize(args: argparse.Namespace) -> int:
+    results = load_results(Path(args.results))
+    text = reporting.run_summary(args.name or Path(args.results).stem, results)
+    if args.report:
+        _write_text(Path(args.report), text)
+    print(text, end="")
+    return EXIT_OK
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    results_path = Path(args.results)
+    golden = Path(args.golden)
+    manifest_file = manifest.manifest_path(results_path)
+    if manifest_file.exists():
+        manifest.check_golden(manifest.load(manifest_file), golden)
+    elif args.require_manifest:
+        raise CliError(f"{manifest_file}: no manifest next to the results file")
+    system = None if args.no_rerun else _build_system(args)
+    report = run_verify(
+        load_results(results_path),
+        load_cases(golden),
+        system,
+        sample=args.sample,
+        seed=args.seed,
+        min_match=args.min_match,
+    )
+    text = reporting.verify_report(report, results_name=results_path.as_posix())
+    if args.report:
+        _write_text(Path(args.report), text)
+    print(text, end="")
+    return EXIT_OK if report.ok else EXIT_BLOCKED
+
+
+def _cmd_grade_replies(args: argparse.Namespace) -> int:
+    # Check before building the judge, so a bad pairing fails without an API call.
+    judge_model = _model(args) if args.judge == "anthropic" else None
+    check = self_preference(args.system_model, judge_model)
+    if check.risky and not args.allow_self_judging:
+        raise CliError(
+            f"judge {judge_model!r} and system {args.system_model!r} are the same model or "
+            "family; use a judge from another family, or pass --allow-self-judging to accept "
+            "the risk"
+        )
+    judge = _build_judge(args)
+    report = grade_hybrid(HeuristicJudge().criteria, judge, load_calibration(Path(args.set)))
+    text = reporting.hybrid_report(report, check)
+    if args.report:
+        _write_text(Path(args.report), text)
+    print(text, end="")
+    return EXIT_OK
+
+
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    report = run_calibration(
+        _build_judge(args),
+        load_calibration(Path(args.set)),
+        probe_verbosity=not args.no_verbosity_probe,
+    )
+    text = reporting.calibration_report(report)
+    if args.report:
+        _write_text(Path(args.report), text)
+    print(text, end="")
+    return EXIT_OK
+
+
+def _cmd_charts(args: argparse.Namespace) -> int:
+    try:
+        from evalgate.adapters import charts
+    except ImportError as exc:  # pragma: no cover - import guard
+        raise CliError("charts need the 'charts' extra: pip install -e '.[charts]'") from exc
+    policy = load_policy(Path(args.policy))
+    baseline = load_results(Path(args.baseline))
+    candidate = load_results(Path(args.candidate))
+    out = Path(args.outdir)
+    n = len(baseline)
+    by_intent = reporting.intent_rates(baseline)
+    overall = reporting.grader_rates(baseline)["All graders (case passes)"]
+    try:
+        charts.pass_rate_chart(
+            {**by_intent, "All cases": overall},
+            policy.min_pass_rate,
+            "Share of cases passing every code grader, by expected intent",
+            f"SYNTHETIC golden set (n={n}), keyword-rules baseline. "
+            "Dots are pass rates, lines are 95% Wilson intervals.",
+            out / "pass-rate-by-intent.png",
+        )
+        charts.before_after_chart(
+            reporting.grader_rates(baseline),
+            reporting.grader_rates(candidate),
+            "A deliberately broken change, before and after",
+            f"SYNTHETIC golden set (n={n}). Pass rate per grader on the same cases; "
+            "the gate blocked this change.",
+            out / "blocked-change.png",
+        )
+        charts.interval_width_chart(
+            overall.rate,
+            [round(50 * (40 ** (i / 60))) for i in range(61)],
+            [60, 200, 1000],
+            "How much a larger golden set narrows the uncertainty",
+            f"COMPUTED from the Wilson formula at a pass rate of {overall.rate:.0%}, not measured. "
+            "Half-width of the 95% interval.",
+            out / "interval-width.png",
+        )
+        charts.failure_category_chart(
+            breakdown(baseline).by_category,
+            breakdown(candidate).by_category,
+            CATEGORIES,
+            "Why cases fail, before and after the broken change",
+            f"SYNTHETIC golden set (n={n}). Each failing case counted once, under its "
+            "primary category.",
+            out / "failure-categories.png",
+        )
+        written = 4
+        if args.repeats_run:
+            repeated = load_results(Path(args.repeats_run))
+            summary = summarize_repeats(repeated)
+            charts.repeats_chart(
+                summary.pass_rates,
+                pass_rate(majority_vote(repeated)).rate,
+                policy.min_pass_rate,
+                f"One system, {summary.runs} runs: single-run pass rates scatter",
+                "SIMULATED noise on the rules baseline. Dots: single runs. "
+                "Line: majority vote per case.",
+                out / "repeat-spread.png",
+            )
+            written += 1
+        if args.cost_runs:
+            points = []
+            for path in args.cost_runs:
+                run = load_results(Path(path))
+                points.append(
+                    (Path(path).stem, summarize_cost(run).cost_per_case, pass_rate(run).rate)
+                )
+            charts.score_cost_chart(
+                points,
+                "Pass rate against cost per case",
+                "SYNTHETIC recorded runs and PLACEHOLDER prices. The dearer run fixed 2 cases "
+                "of 60; the gate blocked it.",
+                out / "score-vs-cost.png",
+            )
+            written += 1
+    except ImportError as exc:  # pragma: no cover - import guard
+        raise CliError("charts need the 'charts' extra: pip install -e '.[charts]'") from exc
+    print(f"wrote {written} charts to {out}")
+    return EXIT_OK
+
+
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {number}")
+    return number
+
+
+def _system_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--system", choices=["rules", "recorded", "anthropic"], default="rules")
+    parser.add_argument("--golden", default="data/golden.jsonl")
+    parser.add_argument("--rules-config", default="systems/rules.toml")
+    parser.add_argument("--recorded", help="predictions to replay with --system recorded")
+    parser.add_argument("--prompt", default="prompts/classify.md")
+    parser.add_argument("--model", help=f"model id (default: $EVALGATE_MODEL or {DEFAULT_MODEL})")
+    parser.add_argument(
+        "--simulate-flip-rate",
+        type=float,
+        default=0.0,
+        help="SIMULATION: chance a call returns a wrong intent",
+    )
+    parser.add_argument(
+        "--simulate-crash-rate",
+        type=float,
+        default=0.0,
+        help="SIMULATION: chance a call raises",
+    )
+    parser.add_argument("--seed", type=int, default=0, help="seed for simulation and sampling")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser; kept separate so tests can inspect it."""
+    parser = argparse.ArgumentParser(prog="evalgate", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="run the system over the golden set and grade it")
+    _system_args(run)
+    run.add_argument("--repeats", type=_positive_int, default=1, help="runs per case")
+    run.add_argument("--workers", type=_positive_int, default=1, help="parallel calls")
+    run.add_argument(
+        "--timeout-s", type=float, help="seconds per case; a slower case scores as a timeout"
+    )
+    run.add_argument("--policy", default="evalgate.toml", help="file holding the [pricing] table")
+    run.add_argument(
+        "--allow-unpriced",
+        action="store_true",
+        help="record cost as 0 for a model with no price instead of stopping",
+    )
+    run.add_argument("--out", default="results/run.jsonl")
+    run.add_argument("--summary", help="also write the summary table to this Markdown file")
+    run.set_defaults(handler=_cmd_run)
+
+    gate = sub.add_parser("gate", help="decide whether a candidate run may merge")
+    gate.add_argument("--candidate", required=True)
+    gate.add_argument("--baseline", help="omit to check the absolute floor only")
+    gate.add_argument("--policy", default="evalgate.toml")
+    gate.add_argument("--report", help="write the Markdown report here")
+    gate.set_defaults(handler=_cmd_gate)
+
+    summarize = sub.add_parser("summarize", help="print the summary of an existing results file")
+    summarize.add_argument("--results", required=True)
+    summarize.add_argument("--name", help="system name to print (default: the file name)")
+    summarize.add_argument("--report", help="write the Markdown summary here")
+    summarize.set_defaults(handler=_cmd_summarize)
+
+    verify = sub.add_parser(
+        "verify", help="regrade a results file and re-run a sample to check it reproduces"
+    )
+    _system_args(verify)
+    verify.add_argument("--results", required=True)
+    verify.add_argument("--sample", type=_positive_int, default=10)
+    verify.add_argument(
+        "--min-match", type=float, default=1.0, help="share of sampled cases that must reproduce"
+    )
+    verify.add_argument("--no-rerun", action="store_true", help="regrade only")
+    verify.add_argument(
+        "--require-manifest", action="store_true", help="fail if the run manifest is missing"
+    )
+    verify.add_argument("--report", help="write the Markdown report here")
+    verify.set_defaults(handler=_cmd_verify)
+
+    replies = sub.add_parser(
+        "grade-replies", help="hybrid grading of reply drafts: code checks, then a judge"
+    )
+    replies.add_argument(
+        "--judge", choices=["standin", "heuristic", "anthropic"], default="standin"
+    )
+    replies.add_argument("--set", default="data/calibration.jsonl")
+    replies.add_argument("--prompts-dir", default="prompts")
+    replies.add_argument("--model", help=f"judge model id (default: {DEFAULT_MODEL})")
+    replies.add_argument(
+        "--system-model", help="model that wrote the drafts, for the self-preference check"
+    )
+    replies.add_argument("--allow-self-judging", action="store_true")
+    replies.add_argument("--report", help="write the Markdown report here")
+    replies.set_defaults(handler=_cmd_grade_replies)
+
+    calibrate = sub.add_parser("calibrate", help="compare a judge with human labels")
+    calibrate.add_argument(
+        "--judge", choices=["heuristic", "standin", "anthropic"], default="heuristic"
+    )
+    calibrate.add_argument(
+        "--no-verbosity-probe", action="store_true", help="skip the padding test"
+    )
+    calibrate.add_argument("--set", default="data/calibration.jsonl")
+    calibrate.add_argument("--prompts-dir", default="prompts")
+    calibrate.add_argument(
+        "--model", help=f"model id (default: $EVALGATE_MODEL or {DEFAULT_MODEL})"
+    )
+    calibrate.add_argument("--report", help="write the Markdown report here")
+    calibrate.set_defaults(handler=_cmd_calibrate)
+
+    charts = sub.add_parser("charts", help="render the README charts from two result files")
+    charts.add_argument("--baseline", required=True)
+    charts.add_argument("--candidate", required=True)
+    charts.add_argument("--policy", default="evalgate.toml")
+    charts.add_argument("--outdir", default="docs/images")
+    charts.add_argument("--repeats-run", help="a results file with repeats, for the spread chart")
+    charts.add_argument(
+        "--cost-runs", nargs="+", help="results files to place on the score-vs-cost chart"
+    )
+    charts.set_defaults(handler=_cmd_charts)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the CLI and return its exit code."""
+    args = build_parser().parse_args(argv)
+    try:
+        return int(args.handler(args))
+    except (
+        CliError,
+        DataError,
+        RulesConfigError,
+        GateError,
+        CalibrationError,
+        PricingError,
+        RepeatError,
+        manifest.ManifestError,
+        FatalSystemError,
+        ValueError,
+    ) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

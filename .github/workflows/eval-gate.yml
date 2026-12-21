@@ -1,0 +1,72 @@
+name: eval-gate
+
+# Runs the eval on every pull request, reports the change in pass rate, and fails the
+# check when the gate blocks. Uses the `pull_request` trigger on purpose: it never
+# exposes secrets to code from a fork. Do not switch this to `pull_request_target`.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eval-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write # to post the report as a comment
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          # The gate reads the system config and policy from the base commit.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e .
+
+      - name: Run the eval and apply the gate
+        id: gate
+        run: |
+          set +e
+          scripts/ci_gate.sh "$BASE_SHA"
+          echo "exit_code=$?" >>"$GITHUB_OUTPUT"
+
+      - name: Write the report to the job summary
+        if: always()
+        run: |
+          if [ -f results/ci/report.md ]; then
+            cat results/ci/report.md >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "The gate stopped before writing a report. See the log." >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Post or update the pull request comment
+        if: always()
+        # A pull request from a fork gets a read-only token, so this step may fail
+        # there. The job summary above still carries the report.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          existing=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- evalgate-report -->")) | .id' | head -n 1)
+          if [ -n "$existing" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$existing" -F body=@results/ci/report.md >/dev/null
+          else
+            gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -F body=@results/ci/report.md >/dev/null
+          fi
+
+      - name: Enforce the gate
+        run: exit "${{ steps.gate.outputs.exit_code }}"

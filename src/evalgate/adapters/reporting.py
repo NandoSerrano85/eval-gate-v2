@@ -1,0 +1,348 @@
+"""Markdown reports. Every rate is printed with its sample size and interval."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from evalgate.app import CalibrationReport, VerifyReport
+from evalgate.domain.bias import SelfPreferenceCheck
+from evalgate.domain.cost import CostSummary, summarize_cost
+from evalgate.domain.gate import GateDecision, format_p, pass_rate
+from evalgate.domain.hybrid import HybridReport
+from evalgate.domain.models import INTENTS, CaseResult
+from evalgate.domain.repeats import RepeatSummary, majority_vote, summarize_repeats
+from evalgate.domain.stats import Proportion, proportion
+from evalgate.domain.taxonomy import DESCRIPTIONS, FailureBreakdown, breakdown, primary_category
+
+GATE_MARKER = "<!-- evalgate-report -->"
+
+
+def _rate(p: Proportion) -> str:
+    return f"{p.rate:.1%}"
+
+
+def _interval(p: Proportion) -> str:
+    return f"{p.low:.1%} to {p.high:.1%}"
+
+
+def _row(label: str, p: Proportion) -> str:
+    return f"| {label} | {p.successes} | {p.n} | {_rate(p)} | {_interval(p)} |"
+
+
+def grader_rates(results: Sequence[CaseResult]) -> dict[str, Proportion]:
+    """Pass rate per grader plus the all-graders rate, keyed by a display label."""
+    n = len(results)
+    return {
+        "Intent match": proportion(sum(r.intent_ok for r in results), n),
+        "Order number match": proportion(sum(r.order_number_ok for r in results), n),
+        "All graders (case passes)": pass_rate(results),
+    }
+
+
+def intent_rates(results: Sequence[CaseResult]) -> dict[str, Proportion]:
+    """All-graders pass rate per expected intent, in label-set order."""
+    rates: dict[str, Proportion] = {}
+    for intent in INTENTS:
+        subset = [r for r in results if r.expected_intent == intent]
+        if subset:
+            rates[intent] = pass_rate(subset)
+    return rates
+
+
+def failure_table(failures: FailureBreakdown) -> list[str]:
+    """Failures by primary category: count, share of failures, and example case ids."""
+    if not failures.total_failures:
+        return ["No failing cases."]
+    lines = [
+        f"Failures by category ({failures.total_failures} failing of "
+        f"{failures.total_cases} cases; each failure counted once, under its primary category):",
+        "",
+        "| Category | What it means | Failures | Share of failures | Examples |",
+        "|---|---|---:|---:|---|",
+    ]
+    for category, count in failures.by_category.items():
+        lines.append(
+            f"| `{category}` | {DESCRIPTIONS[category]} | {count} | "
+            f"{failures.share(category):.0%} | {', '.join(failures.examples[category])} |"
+        )
+    return lines
+
+
+def cost_lines(cost: CostSummary) -> list[str]:
+    """One paragraph on spend; says so plainly when no model was called."""
+    if not cost.has_model_calls:
+        return ["Cost: no model calls were made (offline system), so cost is $0."]
+    return [
+        f"Cost: {cost.calls} model calls, {cost.input_tokens:,} input and "
+        f"{cost.output_tokens:,} output tokens, ${cost.cost_usd:.4f} in total "
+        f"(${cost.cost_per_case:.5f} and {cost.tokens_per_case:,.0f} tokens per case run). "
+        f"Latency: mean {cost.mean_latency_ms:,.0f} ms, p95 {cost.p95_latency_ms:,.0f} ms.",
+    ]
+
+
+def repeat_lines(repeats: RepeatSummary) -> list[str]:
+    """Spread across repeated runs and the flaky cases; empty for a single run."""
+    if repeats.runs <= 1:
+        return []
+    rates = ", ".join(f"{r:.1%}" for r in repeats.pass_rates)
+    lines = [
+        f"Repeats: {repeats.runs} runs of {repeats.cases} cases. Pass rate per run: {rates} "
+        f"(mean {repeats.mean:.1%}, standard deviation {repeats.stdev * 100:.1f} points, "
+        f"spread {repeats.spread * 100:.1f} points). Flaky cases (verdict changed between "
+        f"runs): {len(repeats.flaky)} ({repeats.flaky_share:.1%}).",
+    ]
+    if repeats.flaky:
+        lines += ["", "Flaky: " + ", ".join(repeats.flaky)]
+    lines += [
+        "",
+        "The tables above use one verdict per case: pass if it passed in more than half "
+        "of the runs.",
+    ]
+    return lines
+
+
+def run_summary(system_name: str, results: Sequence[CaseResult]) -> str:
+    """Summary of one run: per-grader and per-intent rates, failures by category, the
+    failing cases, cost, and (with repeats) the spread across runs."""
+    repeats = summarize_repeats(results)
+    voted = majority_vote(results)
+    crashed = sum(r.crashed for r in results)
+    lines = [
+        f"System: `{system_name}`. Cases: {len(voted)}."
+        + (f" Runs: {repeats.runs}." if repeats.runs > 1 else "")
+        + " Intervals are 95% Wilson intervals.",
+        "",
+        "| Grader | Passed | n | Rate | 95% interval |",
+        "|---|---:|---:|---:|---|",
+        *(_row(label, p) for label, p in grader_rates(voted).items()),
+        "",
+        "| Expected intent | Passed | n | Rate | 95% interval |",
+        "|---|---:|---:|---:|---|",
+        *(_row(f"`{intent}`", p) for intent, p in intent_rates(voted).items()),
+        "",
+        *failure_table(breakdown(voted)),
+    ]
+    failures = [r for r in voted if not r.passed]
+    if failures:
+        lines += [
+            "",
+            f"Failing cases ({len(failures)}):",
+            "",
+            "| Case | Category | Expected intent | Predicted intent "
+            "| Expected order | Predicted order |",
+            "|---|---|---|---|---|---|",
+        ]
+        for r in failures:
+            lines.append(
+                f"| {r.case_id} | `{primary_category(r)}` | `{r.expected_intent}` "
+                f"| `{r.predicted_intent}` "
+                f"| {r.expected_order_number or 'none'} | {r.predicted_order_number or 'none'} |"
+            )
+    if crashed:
+        lines += [
+            "",
+            f"Crashes and timeouts: {crashed} of {len(results)} case runs. Each one is "
+            "scored as a failed case, never skipped.",
+        ]
+    lines += ["", *cost_lines(summarize_cost(results))]
+    extra = repeat_lines(repeats)
+    if extra:
+        lines += ["", *extra]
+    return "\n".join(lines) + "\n"
+
+
+def gate_report(decision: GateDecision) -> str:
+    """The pull-request comment: verdict first, then the numbers behind it."""
+    verdict = "PASSED" if decision.passed else "BLOCKED"
+    lines = [GATE_MARKER, f"## Eval gate: {verdict}", ""]
+    lines += [f"- Blocked because {reason}." for reason in decision.reasons]
+    lines += [f"- Note: {warning}." for warning in decision.warnings]
+    if decision.reasons or decision.warnings:
+        lines.append("")
+    lines += ["| Run | Passed | n | Rate | 95% interval |", "|---|---:|---:|---:|---|"]
+    if decision.baseline is not None:
+        lines.append(_row("Baseline (base branch)", decision.baseline))
+    lines.append(_row("Candidate (this change)", decision.candidate))
+    comparison = decision.comparison
+    if comparison is not None:
+        lines += [
+            "",
+            f"Paired comparison on the same {comparison.n} cases: "
+            f"{len(comparison.broken)} broken, {len(comparison.fixed)} fixed, "
+            f"{comparison.both_pass} pass in both, {comparison.both_fail} fail in both. "
+            f"Change in pass rate: {comparison.delta * 100:+.1f} points. "
+            f"Exact McNemar {format_p(comparison.p_value)}.",
+        ]
+        if comparison.broken:
+            lines += ["", "Newly failing: " + ", ".join(comparison.broken)]
+        if comparison.fixed:
+            lines += ["", "Newly passing: " + ", ".join(comparison.fixed)]
+    if decision.broken_by_category:
+        lines += [
+            "",
+            "Newly failing, by category:",
+            "",
+            "| Category | Cases |",
+            "|---|---|",
+            *(
+                f"| `{category}` | {len(ids)}: {', '.join(ids)} |"
+                for category, ids in decision.broken_by_category.items()
+            ),
+        ]
+    lines += _gate_cost_lines(decision)
+    for label, repeats in (
+        ("Baseline", decision.baseline_repeats),
+        ("Candidate", decision.candidate_repeats),
+    ):
+        if repeats is not None and repeats.runs > 1:
+            lines += [
+                "",
+                f"{label} repeats: {repeats.runs} runs, pass rate mean {repeats.mean:.1%} "
+                f"(spread {repeats.spread * 100:.1f} points), {len(repeats.flaky)} flaky cases.",
+            ]
+    return "\n".join(lines) + "\n"
+
+
+def _gate_cost_lines(decision: GateDecision) -> list[str]:
+    cand, base = decision.candidate_cost, decision.baseline_cost
+    if cand is None or not (cand.has_model_calls or (base and base.has_model_calls)):
+        return []
+    lines = ["", "| Run | Calls | Tokens per case | Cost per case | Total cost | p95 latency |"]
+    lines.append("|---|---:|---:|---:|---:|---:|")
+    for label, cost in (("Baseline", base), ("Candidate", cand)):
+        if cost is not None:
+            lines.append(
+                f"| {label} | {cost.calls} | {cost.tokens_per_case:,.0f} "
+                f"| ${cost.cost_per_case:.5f} | ${cost.cost_usd:.4f} "
+                f"| {cost.p95_latency_ms:,.0f} ms |"
+            )
+    return lines
+
+
+def calibration_report(report: CalibrationReport) -> str:
+    """Judge calibration: agreement with its sample size, the confusion table, the swap check."""
+    a, s = report.agreement, report.swap
+    lines = [
+        f"Judge: `{report.judge_name}`. Drafts: {a.agreement.n}. Pairs: {s.consistency.n}.",
+        "",
+        f"Judge-human agreement: {_rate(a.agreement)} "
+        f"({a.agreement.successes} of {a.agreement.n}; 95% Wilson interval "
+        f"{_interval(a.agreement)}). Cohen's kappa: {a.kappa:.2f}.",
+        "",
+        "| | Judge: pass | Judge: fail |",
+        "|---|---:|---:|",
+        f"| Human: pass | {a.pass_pass} | {a.pass_fail} |",
+        f"| Human: fail | {a.fail_pass} | {a.fail_fail} |",
+        "",
+        f"Judge returned unknown on {a.unknown} drafts (counted as disagreements).",
+    ]
+    if a.disagreements:
+        lines += ["", "Disagreements: " + ", ".join(a.disagreements)]
+    lines += [
+        "",
+        f"Position-swap consistency: {_rate(s.consistency)} "
+        f"({s.consistency.successes} of {s.consistency.n} pairs; 95% Wilson interval "
+        f"{_interval(s.consistency)}). Picked the first position both times: {s.first_both}. "
+        f"Picked the second position both times: {s.second_both}.",
+    ]
+    if s.inconsistent:
+        lines += ["", "Inconsistent pairs: " + ", ".join(s.inconsistent)]
+    v = report.verbosity
+    if v is not None:
+        lines += [
+            "",
+            f"Verbosity probe (each draft graded again with neutral filler appended): "
+            f"{v.stable.successes} of {v.drafts} verdicts unchanged ({_rate(v.stable)}). "
+            f"Fail to pass after padding: {len(v.fail_to_pass)}. "
+            f"Pass to fail after padding: {len(v.pass_to_fail)}.",
+        ]
+        if v.fail_to_pass:
+            lines += ["", "Rescued by padding alone: " + ", ".join(v.fail_to_pass)]
+    return "\n".join(lines) + "\n"
+
+
+def self_preference_lines(check: SelfPreferenceCheck) -> list[str]:
+    """One line on whether the judge shares a model or family with the system."""
+    if not check.risky:
+        return [
+            f"Self-preference check: judge `{check.judge_model or 'offline'}` and system "
+            f"`{check.system_model or 'offline'}` are not the same model or family."
+        ]
+    what = "the same model" if check.same_model else "the same model family"
+    return [
+        f"Self-preference risk: judge `{check.judge_model}` and system "
+        f"`{check.system_model}` are {what}. A judge can favor text from its own family."
+    ]
+
+
+def hybrid_report(report: HybridReport, check: SelfPreferenceCheck | None = None) -> str:
+    """Hybrid grading: how much code decided, what failed, and agreement with humans."""
+    n = len(report.grades)
+    lines = [
+        f"Judge for open-ended criteria: `{report.judge_name}`. Drafts: {n}.",
+        "",
+        f"Decided by code checks alone: {report.decided_by_code} of {n}. "
+        f"Sent to the judge: {report.judge_calls} of {n} "
+        f"({report.decided_by_code} judge calls saved).",
+        "",
+        "| Code check | Drafts failing it |",
+        "|---|---:|",
+        *(f"| `{name}` | {count} |" for name, count in report.check_failures().items()),
+    ]
+    judged = [g for g in report.grades if g.decided_by == "judge"]
+    if judged:
+        failed = sum(g.verdict == "fail" for g in judged)
+        unknown = sum(g.verdict == "unknown" for g in judged)
+        lines += [
+            "",
+            f"Of the {len(judged)} drafts sent to the judge, it failed {failed} "
+            f"and could not decide {unknown}.",
+        ]
+    a = report.agreement
+    if a is not None:
+        lines += [
+            "",
+            f"Hybrid-human agreement: {_rate(a.agreement)} ({a.agreement.successes} of "
+            f"{a.agreement.n}; 95% Wilson interval {_interval(a.agreement)}). "
+            f"Cohen's kappa: {a.kappa:.2f}.",
+        ]
+        if a.disagreements:
+            lines += ["", "Disagreements: " + ", ".join(a.disagreements)]
+    if check is not None:
+        lines += ["", *self_preference_lines(check)]
+    return "\n".join(lines) + "\n"
+
+
+def verify_report(report: VerifyReport, *, results_name: str) -> str:
+    """Reproducibility report for a results file."""
+    r = report.regrade
+    verdict = "VERIFIED" if report.ok else "FAILED"
+    lines = [f"## Verify: {verdict}", "", f"Results file: `{results_name}`.", ""]
+    lines.append(
+        f"Regrade: {r.checked} rows recomputed from their recorded predictions. "
+        f"Verdicts that do not match the graders: {len(r.tampered)}. "
+        f"Rows whose labels differ from the golden set: {len(r.label_mismatch)}. "
+        f"Rows for unknown cases: {len(r.unknown_cases)}. "
+        f"Golden cases missing from the file: {len(r.missing_cases)}."
+    )
+    for label, ids in (
+        ("Verdict does not match the graders", r.tampered),
+        ("Labels differ from the golden set", r.label_mismatch),
+        ("Unknown cases", r.unknown_cases),
+        ("Missing cases", r.missing_cases),
+    ):
+        if ids:
+            lines += ["", f"{label}: " + ", ".join(ids[:20])]
+    rr = report.rerun
+    if rr is None:
+        lines += ["", "Re-run: skipped (regrade only)."]
+    else:
+        lines += [
+            "",
+            f"Re-run: {len(rr.sampled)} sampled cases run again. Reproduced "
+            f"{rr.reproduced.successes} of {rr.reproduced.n} ({_rate(rr.reproduced)}); "
+            f"required {rr.min_match:.0%}.",
+        ]
+        if rr.differed:
+            lines += ["", "Did not reproduce: " + ", ".join(rr.differed)]
+    return "\n".join(lines) + "\n"
