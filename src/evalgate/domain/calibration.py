@@ -71,6 +71,51 @@ def judge_agreement(
     )
 
 
+# Fewer human labels than this in a class leaves that class's rate too loosely measured
+# to trust: at 15 a judge that is right 90% of the time has a 95% interval of roughly
+# 70% to 97%.
+MIN_LABELS_PER_CLASS = 15
+
+
+@dataclass(frozen=True, slots=True)
+class JudgeRates:
+    """The judge as a classifier of human labels, one rate per class.
+
+    ``tpr`` is the share of human-passed drafts the judge passed; ``tnr`` the share of
+    human-failed drafts it failed. Kappa folds the two together and can hide a lenient
+    judge behind a strict one's numbers; a judge that passes bad drafts shows up here as
+    a low ``tnr``, which is the error that lets a regression through. ``unknown`` counts
+    as a miss in both rates, and ``coverage`` is the share of drafts that got a verdict.
+    """
+
+    tpr: Proportion
+    tnr: Proportion
+    coverage: Proportion
+
+    @property
+    def thin(self) -> bool:
+        """True when either class has fewer than ``MIN_LABELS_PER_CLASS`` labels."""
+        return min(self.tpr.n, self.tnr.n) < MIN_LABELS_PER_CLASS
+
+
+def judge_rates(human: Sequence[Verdict], judge: Sequence[Verdict]) -> JudgeRates:
+    """True-positive and true-negative rates of a judge against human labels.
+
+    Raises:
+        ValueError: if the inputs differ in length.
+    """
+    if len(human) != len(judge):
+        raise ValueError("human labels and judge verdicts must have the same length")
+    pairs = list(zip(human, judge, strict=True))
+    passed = [j for h, j in pairs if h == "pass"]
+    failed = [j for h, j in pairs if h == "fail"]
+    return JudgeRates(
+        tpr=proportion(sum(j == "pass" for j in passed), len(passed)),
+        tnr=proportion(sum(j == "fail" for j in failed), len(failed)),
+        coverage=proportion(sum(j != "unknown" for j in judge), len(judge)),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class PositionSwap:
     """Result of asking a pairwise judge the same question in both orders.

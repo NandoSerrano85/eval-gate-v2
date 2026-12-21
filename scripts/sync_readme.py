@@ -64,6 +64,9 @@ def blocks() -> dict[str, str]:
         seed=7,
     )
     flaky = run_eval(noisy, cases, repeats=5)
+    # The gate compares runs with the same number of repeats, so the baseline for the
+    # flaky demo is the noise-free rules run five times.
+    baseline_5 = run_eval(rules, cases, repeats=5)
     flaky_summary = reporting.run_summary(noisy.name, flaky)
     repeat_part = flaky_summary[flaky_summary.index("Crashes and timeouts:") :]
 
@@ -74,13 +77,13 @@ def blocks() -> dict[str, str]:
     tampered = run_verify(tampered_rows, cases, rules, sample=20, seed=0)
 
     hybrid = grade_hybrid(HeuristicJudge().criteria, StandInJudge(), items)
-    calibration = run_calibration(HeuristicJudge(), items)
+    calibration = run_calibration(HeuristicJudge(), items, code_checks=HeuristicJudge().criteria)
     return {
         "baseline": reporting.run_summary("rules", baseline),
         "gate": _quote(reporting.gate_report(decide(broken, baseline, policy))),
         "cost": _quote(reporting.gate_report(decide(large, small, policy))),
         "repeats": repeat_part,
-        "flaky-gate": _quote(reporting.gate_report(decide(flaky, baseline, policy))),
+        "flaky-gate": _quote(reporting.gate_report(decide(flaky, baseline_5, policy))),
         "verify-honest": _quote(
             reporting.verify_report(honest, results_name="results/baseline.jsonl")
         ),

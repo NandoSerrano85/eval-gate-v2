@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -88,3 +91,73 @@ def test_manifest_errors(tmp_path: Path) -> None:
         manifest.sha256_file(tmp_path / "missing")
     no_config = manifest.build(system="s", golden=bad, config=None, repeats=1, cases=0)
     assert no_config.config_sha256 is None
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_manifest_records_the_commit_and_uncommitted_changes(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        pytest.skip("needs git")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    golden = repo / "golden.jsonl"
+    golden.write_text("one\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    clean = manifest.build(
+        system="s",
+        golden=golden,
+        config=None,
+        repeats=1,
+        cases=1,
+        repo=repo,
+        models=["m-2", "m-1", "m-2"],
+    )
+    assert clean.git_commit is not None
+    assert len(clean.git_commit) == 40
+    assert clean.git_dirty is False
+    assert clean.models == ("m-1", "m-2")
+    (repo / "untracked.txt").write_text("results are usually untracked\n")
+    assert manifest.git_state(repo) == (clean.git_commit, False)
+    golden.write_text("two\n")
+    assert manifest.git_state(repo) == (clean.git_commit, True)
+
+
+def test_manifest_outside_a_repository_has_no_commit(tmp_path: Path) -> None:
+    assert manifest.git_state(tmp_path) == (None, None)
+
+
+def test_older_manifests_still_load(tmp_path: Path) -> None:
+    old = {
+        "cases": 1,
+        "config_path": None,
+        "config_sha256": None,
+        "evalgate_version": "0.2.0",
+        "golden_path": "g",
+        "golden_sha256": "a" * 64,
+        "repeats": 1,
+        "system": "rules",
+    }
+    path = tmp_path / "old.manifest.json"
+    path.write_text(json.dumps(old))
+    loaded = manifest.load(path)
+    assert (loaded.git_commit, loaded.git_dirty, loaded.models) == (None, None, ())
+
+
+def test_manifests_from_different_golden_sets_are_refused(tmp_path: Path) -> None:
+    golden = tmp_path / "golden.jsonl"
+    golden.write_text("one\n")
+    first = manifest.build(system="s", golden=golden, config=None, repeats=1, cases=1)
+    manifest.check_same_golden(first, first)
+    golden.write_text("two\n")
+    second = manifest.build(system="s", golden=golden, config=None, repeats=1, cases=1)
+    with pytest.raises(manifest.ManifestError, match="different golden sets"):
+        manifest.check_same_golden(first, second)

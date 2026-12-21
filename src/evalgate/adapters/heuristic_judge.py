@@ -15,23 +15,25 @@ from evalgate.domain.models import Verdict, Winner
 
 _ORDER_NUMBER = re.compile(r"\b\d{5}\b")
 
+# Phrases match across any whitespace, so the verdict does not depend on where a line
+# wraps. The reflow probe in ``domain/bias.py`` caught the earlier single-space form.
 _PROMISES = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
         r"\bguarantee",
-        r"\bwill (?:arrive|be delivered|be there|ship) (?:by|on|today|tomorrow)\b",
-        r"\brefund (?:has been|is|was) (?:issued|approved|processed)\b",
-        r"\bwe(?:'ll| will) (?:reprint|refund|remake|redo)\b",
+        r"\bwill\s+(?:arrive|be\s+delivered|be\s+there|ship)\s+(?:by|on|today|tomorrow)\b",
+        r"\brefund\s+(?:has\s+been|is|was)\s+(?:issued|approved|processed)\b",
+        r"\bwe(?:'ll|\s+will)\s+(?:reprint|refund|remake|redo)\b",
     )
 )
 
 _NEXT_STEPS = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
-        r"\bplease (?:reply|send|give|check)\b",
-        r"\breply (?:here|with)\b",
-        r"\bwe(?:'ll| will) (?:email|follow up|send|update|confirm|open|look|review|swap)\b",
-        r"\byou can expect\b",
+        r"\bplease\s+(?:reply|send|give|check)\b",
+        r"\breply\s+(?:here|with)\b",
+        r"\bwe(?:'ll|\s+will)\s+(?:email|follow\s+up|send|update|confirm|open|look|review|swap)\b",
+        r"\byou\s+can\s+expect\b",
     )
 )
 

@@ -3,7 +3,12 @@ from __future__ import annotations
 import pytest
 
 from evalgate.app import CalibrationError, run_calibration
-from evalgate.domain.calibration import judge_agreement, position_swap
+from evalgate.domain.calibration import (
+    MIN_LABELS_PER_CLASS,
+    judge_agreement,
+    judge_rates,
+    position_swap,
+)
 from evalgate.domain.models import CalibrationItem, Verdict, Winner
 
 
@@ -102,3 +107,38 @@ def test_run_calibration_exposes_position_bias_end_to_end() -> None:
 def test_run_calibration_needs_complete_pairs() -> None:
     with pytest.raises(CalibrationError, match="c2"):
         run_calibration(FirstPositionJudge(), _items()[:3])
+
+
+def test_rates_split_agreement_by_class() -> None:
+    human: list[Verdict] = ["pass", "pass", "fail", "fail", "fail"]
+    judge: list[Verdict] = ["pass", "unknown", "pass", "fail", "unknown"]
+    rates = judge_rates(human, judge)
+    assert (rates.tpr.successes, rates.tpr.n) == (1, 2)
+    assert (rates.tnr.successes, rates.tnr.n) == (1, 3)
+    assert (rates.coverage.successes, rates.coverage.n) == (3, 5)
+    assert rates.thin
+
+
+def test_rates_are_not_thin_with_enough_labels_in_each_class() -> None:
+    n = MIN_LABELS_PER_CLASS
+    human: list[Verdict] = ["pass"] * n + ["fail"] * n
+    assert not judge_rates(human, human).thin
+    assert judge_rates(human[1:], human[1:]).thin
+
+
+def test_rates_reject_mismatched_lengths() -> None:
+    with pytest.raises(ValueError, match="same length"):
+        judge_rates(["pass"], [])
+
+
+def test_operating_rates_count_only_drafts_that_pass_the_code_checks() -> None:
+    def no_bad_word(email: str, draft: str) -> dict[str, bool]:
+        return {"clean": "bad" not in draft}
+
+    report = run_calibration(FirstPositionJudge(), _items(), code_checks=no_bad_word)
+    assert (report.rates.tpr.successes, report.rates.tnr.successes) == (2, 0)
+    assert report.rates.tnr.n == 2
+    assert report.operating is not None
+    assert report.operating_drafts == 2
+    assert (report.operating.tpr.n, report.operating.tnr.n) == (2, 0)
+    assert run_calibration(FirstPositionJudge(), _items()).operating is None

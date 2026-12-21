@@ -8,12 +8,25 @@ from dataclasses import dataclass
 from evalgate.domain.cost import CostSummary, relative_change, summarize_cost
 from evalgate.domain.models import CaseResult
 from evalgate.domain.repeats import RepeatError, RepeatSummary, majority_vote, summarize_repeats
-from evalgate.domain.stats import Proportion, mcnemar_exact, proportion
+from evalgate.domain.stats import (
+    Proportion,
+    mcnemar_exact,
+    min_detectable_drop,
+    proportion,
+    sign_flip_test,
+)
 from evalgate.domain.taxonomy import FailureBreakdown, breakdown, primary_category
 
 
 class GateError(ValueError):
-    """Raised when two runs cannot be compared (different case ids, empty run)."""
+    """Raised when two runs cannot be compared (different cases or repeat counts, empty run)."""
+
+
+# Floor on the share of discordant cases used for the sensitivity figure. Two runs of a
+# deterministic system can agree on every case, which would make any drop look
+# "detectable"; the floor keeps the figure a statement about a realistic change.
+DISCORDANCE_FLOOR = 0.10
+SENSITIVITY_POWER = 0.80
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,8 +40,10 @@ class GatePolicy:
     # their own: a system that falls over 10% of the time is not shippable even when
     # the cases it does answer are right.
     max_crash_rate: float = 0.05
-    # Share of cases whose verdict differed between repeated runs. Only meaningful
-    # with --repeats >= 2; a single run has no flakiness to measure.
+    # Share of cases whose verdict differed between repeated runs, above which the
+    # report adds a note. It never blocks on its own: for an unchanged system the share
+    # grows with the number of runs (a case passing with probability p looks flaky with
+    # probability 1 - p^k - (1 - p)^k), so a fixed limit would block more as k rises.
     max_flaky_share: float = 0.10
     # Largest allowed relative rise in mean cost per case (0.25 = 25%). A larger rise
     # blocks unless the pass rate also rose with paired significance.
@@ -76,6 +91,136 @@ class PairedComparison:
 
 
 @dataclass(frozen=True, slots=True)
+class FlakyComparison:
+    """Case-by-case comparison of flakiness between two runs with the same repeat count.
+
+    A case is flaky in a run set when its verdict was not the same in every repeat.
+    ``newly_flaky`` were stable in the baseline and flaky in the candidate;
+    ``newly_stable`` the reverse. Comparing the two runs case by case at the same k is
+    what makes the rule independent of k: both sides get the same chances to flip.
+    """
+
+    cases: int
+    runs: int
+    newly_flaky: tuple[str, ...]
+    newly_stable: tuple[str, ...]
+    p_value: float
+
+    @property
+    def rise(self) -> float:
+        """Candidate flaky share minus baseline flaky share."""
+        return (len(self.newly_flaky) - len(self.newly_stable)) / self.cases if self.cases else 0.0
+
+
+def compare_flaky(baseline: RepeatSummary, candidate: RepeatSummary) -> FlakyComparison:
+    """Pair two repeat summaries by case and count where flakiness changed."""
+    base, cand = set(baseline.flaky), set(candidate.flaky)
+    newly_flaky = tuple(sorted(cand - base))
+    newly_stable = tuple(sorted(base - cand))
+    return FlakyComparison(
+        cases=candidate.cases,
+        runs=candidate.runs,
+        newly_flaky=newly_flaky,
+        newly_stable=newly_stable,
+        p_value=mcnemar_exact(len(newly_flaky), len(newly_stable)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MeanComparison:
+    """Per-case mean pass rates over ``runs`` repeats of each arm, compared case by case.
+
+    Used instead of the majority vote for the regression rules when both runs have
+    repeats: averaging the runs of a case keeps information the vote throws away, and
+    the paired test on per-case differences is what Miller (2024) recommends.
+    ``lower`` and ``higher`` list the cases that passed fewer or more runs in the
+    candidate. ``p_value`` is the exact paired sign-flip test on the per-case
+    differences in pass count.
+    """
+
+    n: int
+    runs: int
+    baseline_rate: float
+    candidate_rate: float
+    lower: tuple[str, ...]
+    higher: tuple[str, ...]
+    p_value: float
+    # Mean squared per-case difference in pass rate. With one run per arm this is the
+    # share of discordant cases; it sets the spread of the test statistic.
+    second_moment: float
+
+    @property
+    def delta(self) -> float:
+        """Candidate mean pass rate minus baseline mean pass rate."""
+        return self.candidate_rate - self.baseline_rate
+
+
+def _pass_counts(results: Sequence[CaseResult]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for r in results:
+        counts[r.case_id] = counts.get(r.case_id, 0) + int(r.passed)
+    return counts
+
+
+def compare_means(
+    baseline: Sequence[CaseResult], candidate: Sequence[CaseResult], runs: int
+) -> MeanComparison:
+    """Compare per-case pass counts of two runs with ``runs`` repeats each.
+
+    The caller has already checked that both cover the same cases the same number of
+    times.
+    """
+    base, cand = _pass_counts(baseline), _pass_counts(candidate)
+    ids = sorted(base)
+    differences = [cand[i] - base[i] for i in ids]
+    n = len(ids)
+    return MeanComparison(
+        n=n,
+        runs=runs,
+        baseline_rate=sum(base.values()) / (n * runs),
+        candidate_rate=sum(cand.values()) / (n * runs),
+        lower=tuple(i for i, d in zip(ids, differences, strict=True) if d < 0),
+        higher=tuple(i for i, d in zip(ids, differences, strict=True) if d > 0),
+        p_value=sign_flip_test(differences),
+        second_moment=sum(d * d for d in differences) / (n * runs * runs),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Sensitivity:
+    """How large a real drop would have to be for the paired test to catch it.
+
+    ``drop`` is the approximate smallest drop detected with probability ``power`` at
+    ``alpha``, given ``n`` cases and a per-case disagreement ``discordance`` between the
+    runs: the mean squared per-case difference in pass rate, which with one run per
+    case is the share of cases that differ. The observed value is raised to
+    ``DISCORDANCE_FLOOR`` if lower.
+    """
+
+    n: int
+    observed_discordance: float
+    discordance: float
+    alpha: float
+    power: float
+    drop: float
+    runs: int = 1
+
+
+def sensitivity(n: int, observed: float, alpha: float, runs: int = 1) -> Sensitivity:
+    """The detectable-drop figure for a paired comparison of ``n`` cases."""
+    used = max(observed, DISCORDANCE_FLOOR)
+    return Sensitivity(
+        n=n,
+        observed_discordance=observed,
+        discordance=used,
+        alpha=alpha,
+        power=SENSITIVITY_POWER,
+        drop=min_detectable_drop(n, used, alpha, SENSITIVITY_POWER),
+        runs=runs,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class GateDecision:
     """The gate's verdict. ``reasons`` explain a block; ``warnings`` never block."""
 
@@ -92,6 +237,9 @@ class GateDecision:
     candidate_failures: FailureBreakdown | None = None
     baseline_failures: FailureBreakdown | None = None
     broken_by_category: dict[str, tuple[str, ...]] | None = None
+    flaky_comparison: FlakyComparison | None = None
+    sensitivity: Sensitivity | None = None
+    mean_comparison: MeanComparison | None = None
 
 
 def format_p(p_value: float) -> str:
@@ -158,27 +306,38 @@ def decide(
 ) -> GateDecision:
     """Apply the policy.
 
-    Either run may hold several repeats of the same cases (``run_index`` 0..k-1). The
-    floor and the paired test use one verdict per case, by majority vote across the
-    repeats; crashes and cost are counted over every repeat.
+    Either run may hold several repeats of the same cases (``run_index`` 0..k-1), the
+    same number in both. The floor uses one verdict per case, by majority vote across the
+    repeats. With one run, the regression rules compare those verdicts with the exact
+    McNemar test; with repeats, they compare per-case mean pass rates with the exact
+    paired sign-flip test, which keeps what the vote throws away. Crashes and cost are
+    counted over every repeat.
 
     The gate blocks when any of these holds:
 
     1. the candidate pass rate is below ``min_pass_rate`` (absolute floor);
     2. the candidate dropped more than ``max_drop`` below the baseline;
-    3. the candidate dropped by any amount and the paired exact McNemar test gives
-       ``p < alpha``;
+    3. the candidate dropped by any amount and the paired test gives ``p < alpha``;
     4. more than ``max_crash_rate`` of the candidate's case runs crashed or timed out;
-    5. with repeats, more than ``max_flaky_share`` of cases changed verdict between runs;
+    5. with repeats, more cases became flaky than became stable compared with a baseline
+       run the same number of times, with paired exact McNemar ``p < alpha``;
     6. mean cost per case rose more than ``max_cost_increase`` over the baseline and the
        pass rate did not rise with paired significance to pay for it;
     7. mean cost per case is above ``max_cost_per_case`` (when that is set).
 
     A drop that trips neither 2 nor 3 is reported as a warning: on a small golden set
     it cannot be told apart from noise, and the report says so instead of hiding it.
+    A flaky share above ``max_flaky_share`` is a warning too, never a block, because it
+    grows with the number of runs for an unchanged system. Rule 5 has no fixed-size
+    limit beside the test, unlike rule 2: flakiness exists only in a stochastic system,
+    so its observed change is always partly noise. In simulation at 60 cases, a limit of
+    5 or 10 points falsely blocked an unchanged noisy system 15-27% and 3-12% of the time;
+    the paired test alone, 1-2%.
 
     Raises:
-        GateError: if the candidate run is empty or the runs cannot be paired.
+        GateError: if the candidate run is empty, the runs cannot be paired, or the two
+            runs have different numbers of repeats (a majority of 5 and a single draw
+            are not the same measurement).
     """
     if not candidate:
         raise GateError("candidate run is empty")
@@ -189,6 +348,11 @@ def decide(
         base_voted = majority_vote(baseline) if baseline else None
     except RepeatError as exc:
         raise GateError(str(exc)) from exc
+    if base_repeats is not None and base_repeats.runs != cand_repeats.runs:
+        raise GateError(
+            f"the baseline has {base_repeats.runs} run(s) per case and the candidate "
+            f"{cand_repeats.runs}; run both with the same --repeats so they are comparable"
+        )
 
     cand = pass_rate(cand_voted)
     cand_cost = summarize_cost(candidate)
@@ -212,17 +376,33 @@ def decide(
         else:
             warnings.append(described)
 
+    flaky: FlakyComparison | None = None
     if cand_repeats.runs > 1:
-        if cand_repeats.flaky_share > policy.max_flaky_share:
-            reasons.append(
-                f"{len(cand_repeats.flaky)} of {cand_repeats.cases} cases "
-                f"({cand_repeats.flaky_share:.1%}) changed verdict across "
-                f"{cand_repeats.runs} runs, above the allowed {policy.max_flaky_share:.1%}"
+        described = (
+            f"{len(cand_repeats.flaky)} of {cand_repeats.cases} cases "
+            f"({cand_repeats.flaky_share:.1%}) changed verdict across {cand_repeats.runs} runs"
+        )
+        if base_repeats is not None:
+            flaky = compare_flaky(base_repeats, cand_repeats)
+            rise_text = (
+                f"the flaky share rose {flaky.rise * 100:.1f} points over the baseline "
+                f"at the same {flaky.runs} runs ({len(flaky.newly_flaky)} newly flaky, "
+                f"{len(flaky.newly_stable)} newly stable; exact McNemar "
+                f"{format_p(flaky.p_value)})"
             )
-        elif cand_repeats.flaky:
+            if flaky.rise > 0 and flaky.p_value < policy.alpha:
+                reasons.append(f"{rise_text}, significant at alpha={policy.alpha}")
+            elif flaky.rise > 0:
+                warnings.append(f"{rise_text}: not significant")
+        if cand_repeats.flaky_share > policy.max_flaky_share:
             warnings.append(
-                f"{len(cand_repeats.flaky)} flaky cases across {cand_repeats.runs} runs "
-                f"(pass rate spread {cand_repeats.spread * 100:.1f} points)"
+                f"{described}, above the reference {policy.max_flaky_share:.1%}; this share "
+                "grows with the number of runs, so it blocks only as a rise over a baseline "
+                "run the same number of times"
+            )
+        elif cand_repeats.flaky and base_repeats is None:
+            warnings.append(
+                f"{described} (pass rate spread {cand_repeats.spread * 100:.1f} points)"
             )
 
     if policy.max_cost_per_case and cand_cost.cost_per_case > policy.max_cost_per_case:
@@ -233,29 +413,48 @@ def decide(
 
     base: Proportion | None = None
     comparison: PairedComparison | None = None
+    sens: Sensitivity | None = None
+    means: MeanComparison | None = None
     broken_by_category: dict[str, tuple[str, ...]] | None = None
     if base_voted is None:
         warnings.append("no baseline run: only the absolute checks were applied")
     else:
         base = pass_rate(base_voted)
         comparison = compare_paired(base_voted, cand_voted)
-        drop = -comparison.delta
+        if cand_repeats.runs > 1:
+            assert baseline is not None
+            means = compare_means(baseline, candidate, cand_repeats.runs)
+            delta, p_value = means.delta, means.p_value
+            sens = sensitivity(means.n, means.second_moment, policy.alpha, means.runs)
+        else:
+            delta, p_value = comparison.delta, comparison.p_value
+            discordant = len(comparison.broken) + len(comparison.fixed)
+            sens = sensitivity(comparison.n, discordant / comparison.n, policy.alpha)
+        drop = -delta
         if drop > 0:
-            described = (
-                f"pass rate fell {drop * 100:.1f} points ({base.rate:.1%} to {cand.rate:.1%}, "
-                f"n={cand.n}; {len(comparison.broken)} broken, {len(comparison.fixed)} fixed; "
-                f"exact McNemar {format_p(comparison.p_value)})"
-            )
+            if means is not None:
+                described = (
+                    f"mean pass rate fell {drop * 100:.1f} points ({means.baseline_rate:.1%} "
+                    f"to {means.candidate_rate:.1%} over {means.runs} runs, n={means.n}; "
+                    f"{len(means.lower)} cases passed fewer runs, {len(means.higher)} more; "
+                    f"exact paired sign-flip test {format_p(means.p_value)})"
+                )
+            else:
+                described = (
+                    f"pass rate fell {drop * 100:.1f} points ({base.rate:.1%} to "
+                    f"{cand.rate:.1%}, n={cand.n}; {len(comparison.broken)} broken, "
+                    f"{len(comparison.fixed)} fixed; exact McNemar {format_p(p_value)})"
+                )
             if drop > policy.max_drop:
                 reasons.append(
                     f"{described}, more than the allowed {policy.max_drop * 100:.1f} points"
                 )
-            elif comparison.p_value < policy.alpha:
+            elif p_value < policy.alpha:
                 reasons.append(f"{described}, significant at alpha={policy.alpha}")
             else:
                 warnings.append(f"{described}: within the allowed drop and not significant")
 
-        improved = comparison.delta > 0 and comparison.p_value < policy.alpha
+        improved = delta > 0 and p_value < policy.alpha
         assert base_cost is not None
         change = relative_change(base_cost.cost_per_case, cand_cost.cost_per_case)
         if change is None and cand_cost.cost_per_case > 0:
@@ -271,8 +470,7 @@ def decide(
             if improved:
                 warnings.append(
                     f"{described}, above the allowed {policy.max_cost_increase:.0%}; accepted "
-                    f"because the pass rate rose significantly "
-                    f"({format_p(comparison.p_value)})"
+                    f"because the pass rate rose significantly ({format_p(p_value)})"
                 )
             else:
                 reasons.append(
@@ -301,4 +499,7 @@ def decide(
         candidate_failures=breakdown(cand_voted),
         baseline_failures=breakdown(base_voted) if base_voted is not None else None,
         broken_by_category=broken_by_category,
+        flaky_comparison=flaky,
+        sensitivity=sens,
+        mean_comparison=means,
     )

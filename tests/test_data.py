@@ -92,3 +92,18 @@ def test_no_secrets_committed(root: Path) -> None:
         if path.suffix in {".png"} or not path.is_file():
             continue
         assert not key_like.search(path.read_text(errors="ignore")), relative
+
+
+def test_ci_script_is_executable_in_git(root: Path) -> None:
+    # The workflow runs `scripts/ci_gate.sh` directly, so git must store it as 100755.
+    # The tests below call it through `bash`, which would not notice a missing bit.
+    staged = subprocess.run(
+        ["git", "ls-files", "-s", "scripts/ci_gate.sh"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    if not staged:
+        return  # not a git checkout (e.g. an sdist)
+    assert staged.startswith("100755 "), staged
