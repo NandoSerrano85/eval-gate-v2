@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
-from evalgate.domain.bias import VerbosityProbe, verbosity_probe
+from evalgate.domain.bias import ProbeResult, run_probes
 from evalgate.domain.calibration import (
     Agreement,
     JudgeRates,
@@ -220,7 +220,7 @@ class CalibrationReport:
     judge_name: str
     agreement: Agreement
     swap: PositionSwap
-    verbosity: VerbosityProbe | None = None
+    probes: tuple[ProbeResult, ...] = ()
     rates: JudgeRates | None = None
     # Rates on the drafts that pass every code check: the only drafts hybrid grading
     # sends to a judge, and so the ones its rates must be measured on.
@@ -236,10 +236,13 @@ def run_calibration(
     judge: Judge,
     items: Sequence[CalibrationItem],
     *,
-    probe_verbosity: bool = True,
+    with_probes: bool = True,
     code_checks: Callable[[str, str], Mapping[str, bool]] | None = None,
 ) -> CalibrationReport:
-    """Grade every draft, compare each pair in both orders, and run the padding probe.
+    """Grade every draft, compare each pair in both orders, and run the judge probes.
+
+    The probes reuse the verdicts on the drafts as written, so each costs one judge
+    call per probed draft.
 
     With ``code_checks``, the judge's true-positive and true-negative rates are also
     reported on the drafts that pass every check, the judge's operating distribution in
@@ -283,7 +286,7 @@ def run_calibration(
         judge_name=judge.name,
         agreement=agreement,
         swap=position_swap(pair_ids, original, swapped),
-        verbosity=verbosity_probe(judge.grade, items) if probe_verbosity else None,
+        probes=run_probes(judge.grade, items, verdicts) if with_probes else (),
         rates=rates,
         operating=operating,
         operating_drafts=seen,

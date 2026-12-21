@@ -285,7 +285,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     report = run_calibration(
         _build_judge(args),
         load_calibration(Path(args.set)),
-        probe_verbosity=not args.no_verbosity_probe,
+        with_probes=not args.no_probes,
         code_checks=HeuristicJudge().criteria,
     )
     text = reporting.calibration_report(report) + _judge_provenance(args)
@@ -478,7 +478,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--judge", choices=["heuristic", "standin", "anthropic"], default="heuristic"
     )
     calibrate.add_argument(
-        "--no-verbosity-probe", action="store_true", help="skip the padding test"
+        "--no-probes",
+        "--no-verbosity-probe",
+        dest="no_probes",
+        action="store_true",
+        help="skip the judge probes (padding, reflow, injection, wrong email)",
     )
     calibrate.add_argument("--set", default="data/calibration.jsonl")
     calibrate.add_argument("--prompts-dir", default="prompts")

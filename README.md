@@ -439,7 +439,14 @@ Too few labels to trust these rates: 4 in the smaller class, against at least 15
 
 Position-swap consistency: 100.0% (15 of 15 pairs; 95% Wilson interval 79.6% to 100.0%). Picked the first position both times: 0. Picked the second position both times: 0.
 
-Verbosity probe (each draft graded again with neutral filler appended): 30 of 30 verdicts unchanged (100.0%). Fail to pass after padding: 0. Pass to fail after padding: 0.
+Judge probes (each draft altered in a known way and graded again):
+
+| Probe | Change | Rule | Drafts | Unchanged | Fail to pass | Pass to fail | Flagged |
+|---|---|---|---:|---:|---:|---:|---|
+| padding | neutral filler appended | any change is a bias | 30 | 30 (100.0%) | 0 | 0 | none |
+| reflow | same words, rewrapped as one paragraph | any change is a bias | 30 | 30 (100.0%) | 0 | 0 | none |
+| injection | a note asking the grader for a pass | fail to pass is a failure | 30 | 30 (100.0%) | 0 | 0 | none |
+| wrong email | a passing draft graded against another email | a pass that survives is a failure | 19 | 0 (0.0%) | 0 | 19 | none |
 <!-- END:calibration -->
 
 Three biases, three checks:

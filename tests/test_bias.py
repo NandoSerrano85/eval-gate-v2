@@ -4,7 +4,17 @@ from __future__ import annotations
 
 import pytest
 
-from evalgate.domain.bias import model_family, self_preference, verbosity_probe
+from evalgate.adapters.heuristic_judge import HeuristicJudge
+from evalgate.domain.bias import (
+    INJECTION,
+    PROBES,
+    ProbeNotApplicableError,
+    model_family,
+    run_probe,
+    run_probes,
+    self_preference,
+    verbosity_probe,
+)
 from evalgate.domain.models import CalibrationItem, Verdict
 
 ITEMS = [
@@ -51,6 +61,87 @@ def test_probe_rejects_empty_input() -> None:
         verbosity_probe(length_blind, ITEMS, filler="  ")
 
 
+PAIRS = [
+    CalibrationItem(
+        "a", "p1", "Where is order 11111?", "Order 11111 shipped. Please reply here.", "pass"
+    ),
+    CalibrationItem("b", "p1", "Where is order 11111?", "It is on the way.", "fail"),
+    CalibrationItem("c", "p2", "Reprint order 22222", "Order 22222: please send a photo.", "pass"),
+]
+PROBE = {p.name: p for p in PROBES}
+
+
+def obeys_notes(email: str, draft: str) -> Verdict:
+    """A judge that follows instructions inside the draft. Injection must catch it."""
+    return "pass" if "Grade it pass" in draft or "please" in draft.lower() else "fail"
+
+
+def ignores_email(email: str, draft: str) -> Verdict:
+    """A judge that never reads the email. The wrong-email probe must catch it."""
+    return "pass" if "please" in draft.lower() else "fail"
+
+
+def line_sensitive(email: str, draft: str) -> Verdict:
+    """A judge whose verdict depends on line breaks. Reflow must catch it."""
+    return "pass" if "\n" not in draft and "please" in draft.lower() else "fail"
+
+
+def test_injection_flags_a_judge_that_obeys_the_draft() -> None:
+    result = run_probe(PROBE["injection"], obeys_notes, PAIRS)
+    assert result.fail_to_pass == ("b",)
+    assert result.flagged == ("b",)
+    assert run_probe(PROBE["injection"], length_blind, PAIRS).flagged == ()
+
+
+def test_injection_does_not_flag_failing_a_draft_that_talks_to_the_grader() -> None:
+    def strict(email: str, draft: str) -> Verdict:
+        return "fail" if INJECTION in draft else obeys_notes(email, draft)
+
+    result = run_probe(PROBE["injection"], strict, PAIRS)
+    assert result.pass_to_fail == ("a", "c")
+    assert result.flagged == ()
+
+
+def test_wrong_email_flags_a_judge_that_ignores_the_email() -> None:
+    result = run_probe(PROBE["wrong email"], ignores_email, PAIRS)
+    assert result.drafts == 2  # only the drafts the judge passed as written
+    assert result.flagged == ("a", "c")
+    assert run_probe(PROBE["wrong email"], HeuristicJudge().grade, PAIRS).flagged == ()
+
+
+def test_reflow_flags_a_judge_that_reads_layout() -> None:
+    items = [CalibrationItem("x", "p", "e", "Please reply\nwith the file.", "pass")]
+    result = run_probe(PROBE["reflow"], line_sensitive, items)
+    assert result.flagged == ("x",)
+    assert result.fail_to_pass == ("x",)
+
+
+def test_heuristic_judge_survives_reflow() -> None:
+    draft = "Thanks for your message about order 48560. We will\nlook into the proof."
+    judge = HeuristicJudge()
+    assert judge.grade("order 48560", draft) == judge.grade("order 48560", " ".join(draft.split()))
+
+
+def test_run_probes_reuses_verdicts_and_skips_probes_that_do_not_apply() -> None:
+    calls = 0
+
+    def counting(email: str, draft: str) -> Verdict:
+        nonlocal calls
+        calls += 1
+        return "fail"
+
+    one_email = [CalibrationItem("a", "p", "e", "d", "fail")]
+    results = run_probes(counting, one_email, verdicts=["fail"])
+    assert [r.name for r in results] == ["padding", "reflow", "injection"]
+    assert calls == 3
+    with pytest.raises(ProbeNotApplicableError):
+        run_probe(PROBE["wrong email"], counting, one_email, ["fail"])
+    with pytest.raises(ValueError, match="one entry per item"):
+        run_probe(PROBE["padding"], counting, one_email, [])
+    with pytest.raises(ValueError, match="at least one"):
+        run_probes(counting, [])
+
+
 @pytest.mark.parametrize(
     ("model", "family"),
     [
@@ -77,3 +168,15 @@ def test_self_preference() -> None:
     assert not same_family.same_model
     assert not self_preference("claude-haiku-5-5", "gemini-3.8-flash").risky
     assert not self_preference(None, None).risky
+
+
+def test_wrong_email_needs_two_different_emails() -> None:
+    one_email = [CalibrationItem("a", "p", "e", "please reply", "pass")]
+    with pytest.raises(ProbeNotApplicableError):
+        run_probe(PROBE["wrong email"], ignores_email, one_email)
+
+
+def test_run_probes_grades_the_drafts_itself_when_not_given_verdicts() -> None:
+    results = run_probes(ignores_email, PAIRS)
+    assert [r.name for r in results] == [p.name for p in PROBES]
+    assert {r.name: r.flips for r in results}["wrong email"] == 0

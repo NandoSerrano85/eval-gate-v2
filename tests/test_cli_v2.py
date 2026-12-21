@@ -214,13 +214,17 @@ def test_grade_replies_refuses_a_same_family_judge(
     assert "same model or family" in capsys.readouterr().err
 
 
-def test_calibrate_reports_the_verbosity_probe(
+def test_calibrate_reports_the_judge_probes(
     in_repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["calibrate"]) == EXIT_OK
-    assert "Verbosity probe" in capsys.readouterr().out
-    assert main(["calibrate", "--no-verbosity-probe"]) == EXIT_OK
-    assert "Verbosity probe" not in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Judge probes" in out
+    for name in ("| padding |", "| reflow |", "| injection |", "| wrong email |"):
+        assert name in out
+    for flag in ("--no-probes", "--no-verbosity-probe"):
+        assert main(["calibrate", flag]) == EXIT_OK
+        assert "Judge probes" not in capsys.readouterr().out
 
 
 def test_unpriced_model_is_a_clear_error(

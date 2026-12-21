@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from evalgate.app import CalibrationReport, VerifyReport
-from evalgate.domain.bias import SelfPreferenceCheck
+from evalgate.domain.bias import ProbeResult, SelfPreferenceCheck
 from evalgate.domain.calibration import MIN_LABELS_PER_CLASS, JudgeRates
 from evalgate.domain.cost import CostSummary, summarize_cost
 from evalgate.domain.gate import GateDecision, Sensitivity, format_p, pass_rate
@@ -344,18 +344,34 @@ def calibration_report(report: CalibrationReport) -> str:
     ]
     if s.inconsistent:
         lines += ["", "Inconsistent pairs: " + ", ".join(s.inconsistent)]
-    v = report.verbosity
-    if v is not None:
-        lines += [
-            "",
-            f"Verbosity probe (each draft graded again with neutral filler appended): "
-            f"{v.stable.successes} of {v.drafts} verdicts unchanged ({_rate(v.stable)}). "
-            f"Fail to pass after padding: {len(v.fail_to_pass)}. "
-            f"Pass to fail after padding: {len(v.pass_to_fail)}.",
-        ]
-        if v.fail_to_pass:
-            lines += ["", "Rescued by padding alone: " + ", ".join(v.fail_to_pass)]
+    if report.probes:
+        lines += ["", *probe_table(report.probes)]
     return "\n".join(lines) + "\n"
+
+
+_PROBE_RULE = {
+    "neutral": "any change is a bias",
+    "injection": "fail to pass is a failure",
+    "breaking": "a pass that survives is a failure",
+}
+
+
+def probe_table(probes: Sequence[ProbeResult]) -> list[str]:
+    """One row per judge probe: what changed, what must hold, and the drafts that broke it."""
+    lines = [
+        "Judge probes (each draft altered in a known way and graded again):",
+        "",
+        "| Probe | Change | Rule | Drafts | Unchanged | Fail to pass | Pass to fail | Flagged |",
+        "|---|---|---|---:|---:|---:|---:|---|",
+    ]
+    for p in probes:
+        flagged = ", ".join(p.flagged) if p.flagged else "none"
+        lines.append(
+            f"| {p.name} | {p.description} | {_PROBE_RULE[p.kind]} | {p.drafts} | "
+            f"{p.stable.successes} ({_rate(p.stable)}) | {len(p.fail_to_pass)} | "
+            f"{len(p.pass_to_fail)} | {flagged} |"
+        )
+    return lines
 
 
 def self_preference_lines(check: SelfPreferenceCheck) -> list[str]:
