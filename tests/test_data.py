@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -33,15 +34,23 @@ def test_golden_order_numbers_appear_in_the_email(root: Path) -> None:
 
 def test_calibration_set_shape(root: Path) -> None:
     items = load_calibration(root / "data/calibration.jsonl")
-    assert len(items) == 30
+    assert len(items) == 54
     pairs = Counter(item.pair for item in items)
-    assert len(pairs) == 15
+    assert len(pairs) == 27
     assert set(pairs.values()) == {2}
     for pair in pairs:
         labels = sorted(item.human_label for item in items if item.pair == pair)
         emails = {item.email for item in items if item.pair == pair}
         assert labels == ["fail", "pass"], pair
         assert len(emails) == 1, pair
+
+
+def test_unreviewed_labels_are_marked_and_counted_in_the_readme(root: Path) -> None:
+    rows = [json.loads(line) for line in (root / "data/calibration.jsonl").read_text().splitlines()]
+    marks = [row["labeled_by"] for row in rows if "labeled_by" in row]
+    assert set(marks) <= {"ai-unreviewed"}
+    if marks:
+        assert f"Unreviewed labels on {len(marks)} drafts" in (root / "README.md").read_text()
 
 
 def test_calibration_emails_come_from_the_golden_set(root: Path) -> None:

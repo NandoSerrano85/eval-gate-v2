@@ -190,5 +190,5 @@ def test_wrong_email_probe_on_the_standin_judge_matches_the_readme(root: Path) -
     """The README quotes this figure in prose, outside the generated blocks."""
     items = load_calibration(root / "data/calibration.jsonl")
     result = run_probe(PROBE["wrong email"], StandInJudge().grade, items)
-    assert (len(result.flagged), result.drafts) == (9, 26)
-    assert "9 of 26 drafts still pass" in (root / "README.md").read_text()
+    assert (len(result.flagged), result.drafts) == (20, 46)
+    assert "20 of 46 drafts still pass" in (root / "README.md").read_text()
