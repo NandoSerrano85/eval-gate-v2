@@ -92,3 +92,16 @@ def test_no_secrets_committed(root: Path) -> None:
         if path.suffix in {".png"} or not path.is_file():
             continue
         assert not key_like.search(path.read_text(errors="ignore")), relative
+
+
+def test_ci_script_is_executable_in_git(root: Path) -> None:
+    # The workflow runs scripts/ci_gate.sh directly; without the bit it exits 126.
+    staged = subprocess.run(
+        ["git", "ls-files", "-s", "scripts/ci_gate.sh"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if staged.stdout:  # skipped outside a git checkout
+        assert staged.stdout.startswith("100755"), staged.stdout
