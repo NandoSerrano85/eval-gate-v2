@@ -77,7 +77,7 @@ def blocks() -> dict[str, str]:
     tampered = run_verify(tampered_rows, cases, rules, sample=20, seed=0)
 
     hybrid = grade_hybrid(HeuristicJudge().criteria, StandInJudge(), items)
-    calibration = run_calibration(HeuristicJudge(), items)
+    calibration = run_calibration(HeuristicJudge(), items, code_checks=HeuristicJudge().criteria)
     return {
         "baseline": reporting.run_summary("rules", baseline),
         "gate": _quote(reporting.gate_report(decide(broken, baseline, policy))),

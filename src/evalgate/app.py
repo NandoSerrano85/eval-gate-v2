@@ -13,7 +13,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 from evalgate.domain.bias import VerbosityProbe, verbosity_probe
-from evalgate.domain.calibration import Agreement, PositionSwap, judge_agreement, position_swap
+from evalgate.domain.calibration import (
+    Agreement,
+    JudgeRates,
+    PositionSwap,
+    judge_agreement,
+    judge_rates,
+    position_swap,
+)
 from evalgate.domain.cost import Price, price_usage
 from evalgate.domain.graders import grade_case
 from evalgate.domain.models import CalibrationItem, Case, CaseResult, Prediction, Verdict, Winner
@@ -214,6 +221,11 @@ class CalibrationReport:
     agreement: Agreement
     swap: PositionSwap
     verbosity: VerbosityProbe | None = None
+    rates: JudgeRates | None = None
+    # Rates on the drafts that pass every code check: the only drafts hybrid grading
+    # sends to a judge, and so the ones its rates must be measured on.
+    operating: JudgeRates | None = None
+    operating_drafts: int = 0
 
 
 class CalibrationError(ValueError):
@@ -221,9 +233,18 @@ class CalibrationError(ValueError):
 
 
 def run_calibration(
-    judge: Judge, items: Sequence[CalibrationItem], *, probe_verbosity: bool = True
+    judge: Judge,
+    items: Sequence[CalibrationItem],
+    *,
+    probe_verbosity: bool = True,
+    code_checks: Callable[[str, str], Mapping[str, bool]] | None = None,
 ) -> CalibrationReport:
     """Grade every draft, compare each pair in both orders, and run the padding probe.
+
+    With ``code_checks``, the judge's true-positive and true-negative rates are also
+    reported on the drafts that pass every check, the judge's operating distribution in
+    hybrid grading. Drafts that fail a code check never reach the judge there, so
+    counting them flatters it. No extra judge calls are made.
 
     Raises:
         CalibrationError: if any pair does not hold exactly two drafts.
@@ -232,6 +253,17 @@ def run_calibration(
     agreement = judge_agreement(
         [item.id for item in items], [item.human_label for item in items], verdicts
     )
+    rates = judge_rates([item.human_label for item in items], verdicts)
+    operating: JudgeRates | None = None
+    seen = 0
+    if code_checks is not None:
+        kept = [
+            (item.human_label, verdict)
+            for item, verdict in zip(items, verdicts, strict=True)
+            if all(code_checks(item.email, item.draft).values())
+        ]
+        seen = len(kept)
+        operating = judge_rates([h for h, _ in kept], [v for _, v in kept])
 
     pairs: dict[str, list[CalibrationItem]] = {}
     for item in items:
@@ -252,4 +284,7 @@ def run_calibration(
         agreement=agreement,
         swap=position_swap(pair_ids, original, swapped),
         verbosity=verbosity_probe(judge.grade, items) if probe_verbosity else None,
+        rates=rates,
+        operating=operating,
+        operating_drafts=seen,
     )

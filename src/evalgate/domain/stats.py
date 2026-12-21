@@ -9,6 +9,8 @@ References (full citations in ``docs/METHODS.md``):
 - Exact McNemar test for paired classifier comparison: McNemar (1947); Dietterich (1998).
 - Cohen's kappa for chance-corrected agreement: Cohen (1960).
 - Sample size and detectable difference for McNemar's test: Connor (1987).
+- Exact paired sign-flip (randomization) test: Fisher (1935); Miller (2024) recommends
+  analysing per-question paired differences of resampled scores.
 """
 
 from __future__ import annotations
@@ -90,6 +92,39 @@ def mcnemar_exact(b: int, c: int) -> float:
     k = min(b, c)
     tail = sum(math.comb(n, i) for i in range(k + 1)) / (1 << n)
     return min(1.0, 2.0 * tail)
+
+
+def sign_flip_test(differences: Sequence[int]) -> float:
+    """Exact two-sided paired sign-flip test on integer per-case differences.
+
+    With ``k`` runs of each arm, ``differences[i]`` is the candidate's pass count on case
+    ``i`` minus the baseline's (an integer in ``[-k, k]``). Under the null hypothesis that
+    the two arms are exchangeable, each non-zero difference is equally likely to have
+    either sign. The p-value is the share of the ``2**m`` sign assignments (``m`` non-zero
+    differences) whose total is at least as far from zero as the observed total.
+
+    It is computed exactly, without sampling: differences of equal size are grouped,
+    the number of positive signs in a group of ``c`` is Binomial(c, 1/2), and the null
+    distribution of the total is the convolution of those groups. With one run per arm
+    every difference is -1, 0 or 1 and this is the exact McNemar test.
+
+    Returns 1.0 when every difference is zero.
+    """
+    sizes = Counter(abs(d) for d in differences if d)
+    if not sizes:
+        return 1.0
+    observed = abs(sum(differences))
+    distribution: dict[int, float] = {0: 1.0}
+    for size, count in sizes.items():
+        weights = [math.comb(count, k) / (1 << count) for k in range(count + 1)]
+        merged: dict[int, float] = {}
+        for total, probability in distribution.items():
+            for positives, weight in enumerate(weights):
+                key = total + size * (2 * positives - count)
+                merged[key] = merged.get(key, 0.0) + probability * weight
+        distribution = merged
+    tail = sum(p for total, p in distribution.items() if abs(total) >= observed)
+    return min(1.0, tail)
 
 
 def min_detectable_drop(n: int, discordance: float, alpha: float, power: float = 0.80) -> float:

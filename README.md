@@ -308,6 +308,7 @@ The tables above use one verdict per case: pass if it passed in more than half o
 > ## Eval gate: BLOCKED
 >
 > - Blocked because the flaky share rose 50.0 points over the baseline at the same 5 runs (30 newly flaky, 0 newly stable; exact McNemar p<0.001), significant at alpha=0.05.
+> - Blocked because mean pass rate fell 11.7 points (86.7% to 75.0% over 5 runs, n=60; 30 cases passed fewer runs, 0 more; exact paired sign-flip test p<0.001), more than the allowed 5.0 points.
 > - Note: 10 of 300 case runs crashed or timed out (3.3%); each counts as a failed case.
 > - Note: 30 of 60 cases (50.0%) changed verdict across 5 runs, above the reference 10.0%; this share grows with the number of runs, so it blocks only as a rise over a baseline run the same number of times.
 >
@@ -318,7 +319,11 @@ The tables above use one verdict per case: pass if it passed in more than half o
 >
 > Paired comparison on the same 60 cases: 0 broken, 0 fixed, 52 pass in both, 8 fail in both. Change in pass rate: +0.0 points. Exact McNemar p=1.000.
 >
-> Sensitivity: with 60 cases, assuming 10% of them differ between the runs (0.0% did here; 10% is the planning floor), the paired test catches a real drop of about 11.4 points or more 80% of the time at alpha=0.05 (normal approximation). A smaller real drop can pass as noise.
+> Per-case mean pass rates over 5 runs: baseline 86.7%, candidate 75.0% (-11.7 points). 30 cases passed fewer runs, 0 passed more. Exact paired sign-flip test p<0.001. The regression rules use these means; the verdicts above are one per case by majority vote.
+>
+> Passed fewer runs: g001, g002, g006, g008, g009, g012, g013, g014, g015, g016, g017, g020, g022, g026, g027, g028, g030, g032, g033, g035, g038, g040, g041, g042, g045, g046, g047, g048, g051, g054
+>
+> Sensitivity: with 60 cases run 5 times each and a per-case disagreement of 10.0% between the runs (mean squared difference in per-case pass rate; 3.0% here; 10% is the planning floor), the paired test catches a real drop of about 11.4 points or more 80% of the time at alpha=0.05 (normal approximation). A smaller real drop can pass as noise.
 >
 > Baseline repeats: 5 runs, pass rate mean 86.7% (spread 0.0 points), 0 flaky cases, passed every run (pass^5) 86.7%.
 >
@@ -425,6 +430,12 @@ Judge-human agreement: 86.7% (26 of 30; 95% Wilson interval 70.3% to 94.7%). Coh
 Judge returned unknown on 0 drafts (counted as disagreements).
 
 Disagreements: c03b, c05a, c12a, c14a
+
+On all drafts: true-positive rate (judge passes what a human passed) 15 of 15 (100.0%; 95% Wilson interval 79.6% to 100.0%); true-negative rate (judge fails what a human failed) 11 of 15 (73.3%; 95% Wilson interval 48.0% to 89.1%); verdict given on 30 of 30.
+
+On the 19 drafts that pass every code check, the only ones hybrid grading sends to a judge (15 human pass, 4 human fail): true-positive rate (judge passes what a human passed) 15 of 15 (100.0%; 95% Wilson interval 79.6% to 100.0%); true-negative rate (judge fails what a human failed) 0 of 4 (0.0%; 95% Wilson interval 0.0% to 49.0%); verdict given on 19 of 19.
+
+Too few labels to trust these rates: 4 in the smaller class, against at least 15 needed. Label more drafts that pass the code checks, especially ones a human fails.
 
 Position-swap consistency: 100.0% (15 of 15 pairs; 95% Wilson interval 79.6% to 100.0%). Picked the first position both times: 0. Picked the second position both times: 0.
 

@@ -11,6 +11,7 @@ from evalgate.domain.stats import (
     mcnemar_exact,
     min_detectable_drop,
     proportion,
+    sign_flip_test,
     wilson_interval,
 )
 
@@ -174,3 +175,23 @@ def test_min_detectable_drop_inverts_connors_sample_size(n: int, psi: float, dro
 def test_min_detectable_drop_validates(n: int, psi: float, alpha: float, power: float) -> None:
     with pytest.raises(ValueError, match="must be"):
         min_detectable_drop(n, psi, alpha, power)
+
+
+def test_sign_flip_test_hand_computed() -> None:
+    # Differences 2 and 1: the four sign assignments total 3, 1, -1, -3. Only +-3 are as
+    # extreme as the observed 3, so p = 2/4.
+    assert sign_flip_test([2, 1, 0]) == pytest.approx(0.5)
+    assert sign_flip_test([0, 0]) == 1.0
+    assert sign_flip_test([-1] * 6) == pytest.approx(2 / 64)
+
+
+@given(st.integers(min_value=0, max_value=60), st.integers(min_value=0, max_value=60))
+def test_sign_flip_with_one_run_is_exact_mcnemar(b: int, c: int) -> None:
+    assert sign_flip_test([-1] * b + [1] * c + [0] * 5) == pytest.approx(mcnemar_exact(b, c))
+
+
+@given(st.lists(st.integers(min_value=-5, max_value=5), min_size=1, max_size=200))
+def test_sign_flip_is_a_valid_symmetric_p_value(differences: list[int]) -> None:
+    p = sign_flip_test(differences)
+    assert 0.0 < p <= 1.0
+    assert p == pytest.approx(sign_flip_test([-d for d in differences]))

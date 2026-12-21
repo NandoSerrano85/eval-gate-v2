@@ -3,7 +3,7 @@ PY := .venv/bin/python
 BIN := .venv/bin
 SIM := --repeats 5 --simulate-flip-rate 0.08 --simulate-crash-rate 0.02 --seed 7
 
-.PHONY: setup eval calibrate grade-replies demo-blocked demo-cost demo-flaky demo-verify demos \
+.PHONY: setup eval calibrate grade-replies demo-blocked demo-cost demo-flaky demo-verify demos aa-check \
 	charts readme test lint check eval-online calibrate-online clean
 
 .venv/.installed: pyproject.toml
@@ -52,6 +52,13 @@ demo-verify: eval
 	$(BIN)/evalgate verify --results results/baseline.jsonl --sample 20 --require-manifest --report results/verify.md
 
 demos: demo-blocked demo-cost demo-flaky demo-verify
+
+## A/A check: the SIMULATED noisy system run 20 times, split into 4 arms of 5, every arm
+## gated against every other. Prints how often the gate blocks a system against itself.
+aa-check: setup
+	$(BIN)/evalgate run --repeats 20 --simulate-flip-rate 0.08 --simulate-crash-rate 0.02 \
+		--seed 11 --out results/aa.jsonl >/dev/null
+	$(PY) scripts/aa_check.py --results results/aa.jsonl --arm-repeats 5
 
 ## Redraw every README chart from the runs above.
 charts: demo-blocked demo-cost demo-flaky

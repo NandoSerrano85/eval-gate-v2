@@ -286,6 +286,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         _build_judge(args),
         load_calibration(Path(args.set)),
         probe_verbosity=not args.no_verbosity_probe,
+        code_checks=HeuristicJudge().criteria,
     )
     text = reporting.calibration_report(report) + _judge_provenance(args)
     if args.report:

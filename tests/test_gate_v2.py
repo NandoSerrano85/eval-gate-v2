@@ -196,3 +196,44 @@ def test_inconsistent_repeats_are_a_gate_error() -> None:
 def test_policy_rejects_out_of_range_v2_thresholds(kwargs: dict[str, float]) -> None:
     with pytest.raises(ValueError, match="must be"):
         GatePolicy(**kwargs)
+
+
+def test_repeats_compare_per_case_means_where_the_vote_sees_nothing() -> None:
+    # Six of ten cases slip from 3 of 3 runs to 2 of 3. Every case still passes by
+    # majority vote, so McNemar on the vote sees no change; the per-case means fell
+    # 20 points and the sign-flip test gives p = 2 / 2^6 = 0.031.
+    baseline = _runs(*([True] * 10 for _ in range(3)))
+    candidate = _flaky_run(10, set(range(6)))
+    policy = GatePolicy(min_pass_rate=0.0, max_drop=0.5, alpha=0.05)
+    decision = decide(candidate, baseline, policy)
+    assert decision.comparison is not None
+    assert decision.comparison.broken == ()
+    means = decision.mean_comparison
+    assert means is not None
+    assert means.delta == pytest.approx(-0.2)
+    assert means.lower == tuple(f"c{i:03d}" for i in range(6))
+    assert means.p_value == pytest.approx(2 / 64)
+    assert not decision.passed
+    assert any(
+        "mean pass rate fell 20.0 points" in r and "significant at alpha=0.05" in r
+        for r in decision.reasons
+    )
+
+
+def test_repeats_sensitivity_uses_the_second_moment_of_differences() -> None:
+    baseline = _runs(*([True] * 10 for _ in range(3)))
+    candidate = _flaky_run(10, set(range(6)))
+    s = decide(candidate, baseline, POLICY).sensitivity
+    assert s is not None
+    # Six cases differ by 1/3 in pass rate: (6 * (1/3)^2) / 10 = 0.0667, under the floor.
+    assert s.runs == 3
+    assert s.observed_discordance == pytest.approx(6 / 9 / 10)
+    assert s.discordance == 0.10
+
+
+def test_a_significant_mean_rise_pays_for_a_cost_rise() -> None:
+    baseline = _priced(_flaky_run(10, set(range(6))), cost=0.001)
+    candidate = _priced(_runs(*([True] * 10 for _ in range(3))), cost=0.01)
+    decision = decide(candidate, baseline, POLICY)
+    assert decision.passed
+    assert any("accepted because the pass rate rose significantly" in w for w in decision.warnings)

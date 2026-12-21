@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 from evalgate.app import CalibrationReport, VerifyReport
 from evalgate.domain.bias import SelfPreferenceCheck
+from evalgate.domain.calibration import MIN_LABELS_PER_CLASS, JudgeRates
 from evalgate.domain.cost import CostSummary, summarize_cost
 from evalgate.domain.gate import GateDecision, Sensitivity, format_p, pass_rate
 from evalgate.domain.hybrid import HybridReport
@@ -114,15 +115,25 @@ def pass_hat_line(repeats: RepeatSummary) -> str:
 
 def sensitivity_line(s: Sensitivity) -> str:
     """How large a real drop the paired test would catch most of the time."""
-    if s.observed_discordance < s.discordance:
+    if s.runs > 1:
+        observed = (
+            f"{s.observed_discordance:.1%} here; {s.discordance:.0%} is the planning floor"
+            if s.observed_discordance < s.discordance
+            else "observed here"
+        )
         share = (
-            f"assuming {s.discordance:.0%} of them differ between the runs "
+            f" run {s.runs} times each and a per-case disagreement of {s.discordance:.1%} "
+            f"between the runs (mean squared difference in per-case pass rate; {observed})"
+        )
+    elif s.observed_discordance < s.discordance:
+        share = (
+            f", assuming {s.discordance:.0%} of them differ between the runs "
             f"({s.observed_discordance:.1%} did here; {s.discordance:.0%} is the planning floor)"
         )
     else:
-        share = f"{s.discordance:.1%} of them differing between the runs"
+        share = f", {s.discordance:.1%} of them differing between the runs"
     return (
-        f"Sensitivity: with {s.n} cases, {share}, the paired test catches a real drop of "
+        f"Sensitivity: with {s.n} cases{share}, the paired test catches a real drop of "
         f"about {s.drop * 100:.1f} points or more {s.power:.0%} of the time at "
         f"alpha={s.alpha:g} (normal approximation). A smaller real drop can pass as noise."
     )
@@ -200,6 +211,19 @@ def gate_report(decision: GateDecision) -> str:
             f"Change in pass rate: {comparison.delta * 100:+.1f} points. "
             f"Exact McNemar {format_p(comparison.p_value)}.",
         ]
+        means = decision.mean_comparison
+        if means is not None:
+            lines += [
+                "",
+                f"Per-case mean pass rates over {means.runs} runs: baseline "
+                f"{means.baseline_rate:.1%}, candidate {means.candidate_rate:.1%} "
+                f"({means.delta * 100:+.1f} points). {len(means.lower)} cases passed fewer runs, "
+                f"{len(means.higher)} passed more. Exact paired sign-flip test "
+                f"{format_p(means.p_value)}. The regression rules use these means; the "
+                "verdicts above are one per case by majority vote.",
+            ]
+            if means.lower:
+                lines += ["", "Passed fewer runs: " + ", ".join(means.lower)]
         if decision.sensitivity is not None:
             lines += ["", sensitivity_line(decision.sensitivity)]
         if comparison.broken:
@@ -264,6 +288,17 @@ def _gate_cost_lines(decision: GateDecision) -> list[str]:
     return lines
 
 
+def _rates_text(r: JudgeRates) -> str:
+    def one(p: Proportion) -> str:
+        return f"{p.successes} of {p.n} ({_rate(p)}; 95% Wilson interval {_interval(p)})"
+
+    return (
+        f"true-positive rate (judge passes what a human passed) {one(r.tpr)}; true-negative "
+        f"rate (judge fails what a human failed) {one(r.tnr)}; verdict given on "
+        f"{r.coverage.successes} of {r.coverage.n}."
+    )
+
+
 def calibration_report(report: CalibrationReport) -> str:
     """Judge calibration: agreement with its sample size, the confusion table, the swap check."""
     a, s = report.agreement, report.swap
@@ -283,6 +318,23 @@ def calibration_report(report: CalibrationReport) -> str:
     ]
     if a.disagreements:
         lines += ["", "Disagreements: " + ", ".join(a.disagreements)]
+    if report.rates is not None:
+        lines += ["", "On all drafts: " + _rates_text(report.rates)]
+    if report.operating is not None:
+        o = report.operating
+        lines += [
+            "",
+            f"On the {report.operating_drafts} drafts that pass every code check, the only "
+            f"ones hybrid grading sends to a judge ({o.tpr.n} human pass, {o.tnr.n} human "
+            f"fail): {_rates_text(o)}",
+        ]
+        if o.thin:
+            lines += [
+                "",
+                f"Too few labels to trust these rates: {min(o.tpr.n, o.tnr.n)} in the smaller "
+                f"class, against at least {MIN_LABELS_PER_CLASS} needed. Label more drafts "
+                "that pass the code checks, especially ones a human fails.",
+            ]
     lines += [
         "",
         f"Position-swap consistency: {_rate(s.consistency)} "
