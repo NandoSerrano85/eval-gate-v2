@@ -15,6 +15,7 @@ from pathlib import Path
 
 from evalgate.adapters import manifest, reporting
 from evalgate.adapters.anthropic_llm import DEFAULT_MODEL, AnthropicJudge, AnthropicSystem
+from evalgate.adapters.cache import Cache, CachingJudge, CachingSystem
 from evalgate.adapters.heuristic_judge import HeuristicJudge
 from evalgate.adapters.jsonl import (
     DataError,
@@ -171,19 +172,52 @@ def load_pricing(path: Path) -> dict[str, Price]:
         raise CliError(f"{path}: invalid pricing table ({exc})") from exc
 
 
+def _open_cache(args: argparse.Namespace) -> Cache | None:
+    return Cache(Path(args.cache)) if getattr(args, "cache", None) else None
+
+
+def _close_cache(cache: Cache | None) -> None:
+    if cache is not None:
+        print(cache.summary(), file=sys.stderr)
+        cache.close()
+
+
+def _prompts_sha256(args: argparse.Namespace) -> str:
+    prompts = Path(args.prompts_dir)
+    return "".join(
+        manifest.sha256_file(prompts / name) for name in ("judge_grade.md", "judge_compare.md")
+    )
+
+
+def _cached_judge(args: argparse.Namespace, cache: Cache | None) -> Judge:
+    judge = _build_judge(args)
+    if cache is None:
+        return judge
+    prompts = _prompts_sha256(args) if args.judge == "anthropic" else None
+    return CachingJudge(judge, cache, prompts)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     system = _build_system(args)
     golden = Path(args.golden)
     cases = load_cases(golden)
-    results = run_eval(
-        system,
-        cases,
-        repeats=args.repeats,
-        workers=args.workers,
-        timeout_s=args.timeout_s,
-        pricing=load_pricing(Path(args.policy)),
-        strict_pricing=not args.allow_unpriced,
-    )
+    config = _config_path(args)
+    cache = _open_cache(args)
+    if cache is not None:
+        config_sha = manifest.sha256_file(config) if config else None
+        system = CachingSystem(system, cache, config_sha, timeout_s=args.timeout_s)
+    try:
+        results = run_eval(
+            system,
+            cases,
+            repeats=args.repeats,
+            workers=args.workers,
+            timeout_s=args.timeout_s,
+            pricing=load_pricing(Path(args.policy)),
+            strict_pricing=not args.allow_unpriced,
+        )
+    finally:
+        _close_cache(cache)
     out = Path(args.out)
     save_results(out, results)
     manifest.save(
@@ -191,10 +225,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         manifest.build(
             system=system.name,
             golden=golden,
-            config=_config_path(args),
+            config=config,
             repeats=args.repeats,
             cases=len(cases),
             models=models_used(results),
+            cached=cache.hits if cache is not None else 0,
         ),
     )
     summary = reporting.run_summary(system.name, results)
@@ -272,8 +307,13 @@ def _cmd_grade_replies(args: argparse.Namespace) -> int:
             "family; use a judge from another family, or pass --allow-self-judging to accept "
             "the risk"
         )
-    judge = _build_judge(args)
-    report = grade_hybrid(HeuristicJudge().criteria, judge, load_calibration(Path(args.set)))
+    cache = _open_cache(args)
+    try:
+        report = grade_hybrid(
+            HeuristicJudge().criteria, _cached_judge(args, cache), load_calibration(Path(args.set))
+        )
+    finally:
+        _close_cache(cache)
     text = reporting.hybrid_report(report, check) + _judge_provenance(args)
     if args.report:
         _write_text(Path(args.report), text)
@@ -282,12 +322,16 @@ def _cmd_grade_replies(args: argparse.Namespace) -> int:
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
-    report = run_calibration(
-        _build_judge(args),
-        load_calibration(Path(args.set)),
-        with_probes=not args.no_probes,
-        code_checks=HeuristicJudge().criteria,
-    )
+    cache = _open_cache(args)
+    try:
+        report = run_calibration(
+            _cached_judge(args, cache),
+            load_calibration(Path(args.set)),
+            with_probes=not args.no_probes,
+            code_checks=HeuristicJudge().criteria,
+        )
+    finally:
+        _close_cache(cache)
     text = reporting.calibration_report(report) + _judge_provenance(args)
     if args.report:
         _write_text(Path(args.report), text)
@@ -406,6 +450,9 @@ def _system_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seed", type=int, default=0, help="seed for simulation and sampling")
 
 
+_CACHE_HELP = "sqlite file of earlier answers; an unchanged input is not paid for again"
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser; kept separate so tests can inspect it."""
     parser = argparse.ArgumentParser(prog="evalgate", description=__doc__)
@@ -424,6 +471,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="record cost as 0 for a model with no price instead of stopping",
     )
+    run.add_argument("--cache", help=_CACHE_HELP)
     run.add_argument("--out", default="results/run.jsonl")
     run.add_argument("--summary", help="also write the summary table to this Markdown file")
     run.set_defaults(handler=_cmd_run)
@@ -470,6 +518,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--system-model", help="model that wrote the drafts, for the self-preference check"
     )
     replies.add_argument("--allow-self-judging", action="store_true")
+    replies.add_argument("--cache", help=_CACHE_HELP)
     replies.add_argument("--report", help="write the Markdown report here")
     replies.set_defaults(handler=_cmd_grade_replies)
 
@@ -489,6 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument(
         "--model", help=f"model id (default: $EVALGATE_MODEL or {DEFAULT_MODEL})"
     )
+    calibrate.add_argument("--cache", help=_CACHE_HELP)
     calibrate.add_argument("--report", help="write the Markdown report here")
     calibrate.set_defaults(handler=_cmd_calibrate)
 

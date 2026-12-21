@@ -85,11 +85,12 @@ check: lint test
 eval-online: setup
 	$(BIN)/pip install --quiet -e ".[llm]"
 	$(BIN)/evalgate run --system anthropic --repeats 3 --workers 4 --timeout-s 60 \
-		--out results/online.jsonl --summary results/online.md
+		--cache results/cache.sqlite --out results/online.jsonl --summary results/online.md
 
 calibrate-online: setup
 	$(BIN)/pip install --quiet -e ".[llm]"
-	$(BIN)/evalgate calibrate --judge anthropic --report results/calibration-online.md
+	$(BIN)/evalgate calibrate --judge anthropic --cache results/cache.sqlite \
+		--report results/calibration-online.md
 
 clean:
 	rm -rf results .pytest_cache .mypy_cache .ruff_cache .coverage htmlcov

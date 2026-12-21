@@ -47,6 +47,8 @@ class Manifest:
     git_commit: str | None = None
     git_dirty: bool | None = None
     models: tuple[str, ...] = ()
+    # Predictions answered from the cache instead of the system; 0 for a fresh run.
+    cached: int = 0
 
 
 def git_state(directory: Path) -> tuple[str | None, bool | None]:
@@ -99,11 +101,13 @@ def build(
     cases: int,
     models: Sequence[str] = (),
     repo: Path | None = None,
+    cached: int = 0,
 ) -> Manifest:
     """Hash the inputs of a run and record the commit it ran at.
 
     ``repo`` is the directory whose git commit is recorded (default: the current
-    directory). ``models`` are the model ids that answered during the run.
+    directory). ``models`` are the model ids that answered during the run, and
+    ``cached`` the predictions replayed from the cache.
     """
     commit, dirty = git_state(repo if repo is not None else Path.cwd())
     return Manifest(
@@ -118,6 +122,7 @@ def build(
         git_commit=commit,
         git_dirty=dirty,
         models=tuple(sorted(set(models))),
+        cached=cached,
     )
 
 
