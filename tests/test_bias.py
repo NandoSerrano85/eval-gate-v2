@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from evalgate.adapters.heuristic_judge import HeuristicJudge
+from evalgate.adapters.jsonl import load_calibration
+from evalgate.adapters.standin_judge import StandInJudge
 from evalgate.domain.bias import (
     INJECTION,
     PROBES,
@@ -180,3 +184,11 @@ def test_run_probes_grades_the_drafts_itself_when_not_given_verdicts() -> None:
     results = run_probes(ignores_email, PAIRS)
     assert [r.name for r in results] == [p.name for p in PROBES]
     assert {r.name: r.flips for r in results}["wrong email"] == 0
+
+
+def test_wrong_email_probe_on_the_standin_judge_matches_the_readme(root: Path) -> None:
+    """The README quotes this figure in prose, outside the generated blocks."""
+    items = load_calibration(root / "data/calibration.jsonl")
+    result = run_probe(PROBE["wrong email"], StandInJudge().grade, items)
+    assert (len(result.flagged), result.drafts) == (9, 26)
+    assert "9 of 26 drafts still pass" in (root / "README.md").read_text()

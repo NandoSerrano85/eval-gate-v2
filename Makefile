@@ -18,7 +18,7 @@ setup: .venv/.installed
 eval: setup
 	$(BIN)/evalgate run --out results/baseline.jsonl --summary results/baseline.md
 
-## Compare the stand-in judge with the human labels; position-swap and padding probes.
+## Compare the stand-in judge with the human labels; position-swap check and judge probes.
 calibrate: setup
 	$(BIN)/evalgate calibrate --report results/calibration.md
 

@@ -72,7 +72,7 @@ What to do:
 
 ## Stage 4: non-deterministic systems
 
-**Status in v2:** the basics are built. `--repeats k` stores every trial; reports show each run's pass rate, the spread, the flaky cases and pass^k (including the share of cases that pass on every trial); the gate uses a per-case majority vote, requires equal k on both runs, and blocks when flakiness rises significantly against the baseline. What remains from the list below is the paired test on per-case mean pass rates.
+**Status in v2:** the basics are built. `--repeats k` stores every trial; reports show each run's pass rate, the spread, the flaky cases and pass^k (including the share of cases that pass on every trial); the gate uses a per-case majority vote, requires equal k on both runs, blocks when flakiness rises significantly against the baseline, and compares per-case mean pass rates with an exact paired sign-flip test. `make aa-check` measures the false-block rate on an unchanged system. The online targets cache answers, so re-running an unchanged baseline costs nothing.
 
 **Trigger:** two identical runs disagree on any case.
 
@@ -81,7 +81,7 @@ What to do:
 - Feed the gate the per-case mean, and replace the exact McNemar test with a paired test on per-case differences. Averaging trials reduces the random component of the score and therefore the standard error [3].
 - Flag cases whose trials disagree. A flaky case is either ambiguous (fix the label or the guide) or sits on a decision boundary (worth knowing either way).
 
-**What breaks first:** cost multiplies by k. Use k > 1 on the nightly run only.
+**What breaks first:** cost multiplies by k. Use k > 1 on the nightly run only, and keep the baseline's runs in the cache so only the candidate is paid for.
 
 ## Stage 5: more than one task
 
@@ -100,7 +100,8 @@ What to do:
 
 A judge is a model-based grader and needs the same discipline as the system it grades. Model-based graders are flexible and need calibration against human experts; human graders are the reference and are slow and costly [1].
 
-- **Recalibrate on every judge change:** new judge model, new judge prompt, new rubric. Agreement measured on the old judge says nothing about the new one.
+- **Recalibrate on every judge change:** new judge model, new judge prompt, new rubric. Agreement measured on the old judge says nothing about the new one. The calibration run includes the judge probes and the error rates on code-passing drafts.
+- **Label toward the judge's operating distribution.** The judge only sees drafts that pass the code checks, so new labels should come from those, with at least 15 human-failed ones before the true-negative rate means much.
 - **Pin the judge model id** for the same reason as the system's.
 - **Use a different model family for the judge than for the system** where possible. Zheng et al. list self-enhancement among the biases they examine in LLM judges, next to position and verbosity bias [2].
 - **Keep the position-swap check in the calibration run.** For pairwise judging, call the judge in both orders and count a win only when both orders agree; treat disagreement as a tie. That is the conservative approach Zheng et al. use [2].

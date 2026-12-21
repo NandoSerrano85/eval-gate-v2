@@ -14,10 +14,10 @@ src/evalgate/
     repeats.py       repeated runs, flakiness, majority vote, pass^k   (v2)
     verify.py        regrade and re-run comparison                     (v2)
     hybrid.py        code checks first, judge second                   (v2)
-    bias.py          verbosity probe, self-preference check            (v2)
-    stats.py         Wilson interval, exact McNemar, Cohen's kappa
+    bias.py          judge probes, self-preference check               (v2)
+    stats.py         Wilson interval, exact McNemar, sign-flip, kappa
     gate.py          GatePolicy, paired comparison, the decision
-    calibration.py   judge-human agreement, position-swap check
+    calibration.py   judge-human agreement, TPR/TNR, position swap
   ports.py           TaskSystem and Judge protocols, FatalSystemError
   app.py             use cases: run_eval, run_verify, run_calibration
   adapters/
@@ -28,6 +28,7 @@ src/evalgate/
     heuristic_judge.py  code checks for three rubric criteria
     standin_judge.py    keyword stand-in for the open-ended criteria     (v2)
     manifest.py      run manifests: hashes, git commit, model ids        (v2)
+    cache.py         content-hash cache of predictions and verdicts      (v2)
     jsonl.py         file loading and saving, with validation
     reporting.py     Markdown reports
     charts.py        README charts (matplotlib, optional)
