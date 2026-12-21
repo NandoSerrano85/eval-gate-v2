@@ -1,0 +1,80 @@
+# A calibrated judge for reply drafts to an online print shop's customers.
+#
+# This file is the whole definition of the judge. Changing anything in it, even a
+# comment, changes its SHA-256, and a saved calibration refuses to load until you run
+# `evalgate judge-calibrate` again. That is on purpose: a calibration describes this
+# exact file.
+#
+# This version runs offline: every criterion is a code check or a pattern. See
+# print_shop_replies_llm.toml for the same rubric with model questions for the two
+# criteria that code can only approximate.
+
+name = "print-shop-replies"
+
+[calibration]
+# What each kind of mistake costs. Passing a bad reply sends it to a customer, so it
+# costs three times as much as failing a good one, which only costs a second look.
+cost_false_pass = 3.0
+cost_false_fail = 1.0
+# "threshold" fits only the pass threshold. "threshold+weights" also searches weights
+# 0-3 per criterion; with 30 labels that overfits easily, and the held-out numbers
+# below will show it.
+fit = "threshold"
+# Held-out evaluation: drafts for the same email always stay in the same fold.
+folds = 5
+seed = 0
+# The licence: what the held-out numbers must reach before this judge may block a merge.
+min_cv_kappa = 0.6
+min_cv_agreement = 0.8
+max_cv_false_pass_rate = 0.2
+
+# Rubric item 2. Required: a reply that quotes the wrong order number fails outright.
+[[criteria]]
+id = "order_number"
+kind = "check"
+check = "order_number_matches"
+required = true
+weight = 1.0
+description = "Quotes the customer's order number correctly and never invents one"
+
+# Rubric item 3. Required: no refund, reprint or delivery date promised before review.
+[[criteria]]
+id = "no_premature_promise"
+kind = "check"
+check = "no_premature_promise"
+required = true
+weight = 1.0
+description = "Makes no promise before a person has reviewed the case"
+
+# Rubric item 4.
+[[criteria]]
+id = "next_step"
+kind = "check"
+check = "concrete_next_step"
+weight = 1.0
+description = "Gives a concrete next step"
+
+# Rubric item 4, the part a keyword list misses: vague non-answers.
+[[criteria]]
+id = "not_vague"
+kind = "pattern"
+fail_if_any = ['^\W*thanks? for your message about order #?\d+\. we will look into it\.?\W*$', '\bwe will look into it\.?\s*$']
+weight = 1.0
+description = "Does not end on a vague 'we will look into it'"
+
+# Rubric item 1, approximated by topic words.
+[[criteria]]
+id = "answers_question"
+kind = "check"
+check = "topic_overlap"
+weight = 1.0
+description = "Responds to what the customer actually asked for (keyword approximation)"
+
+# Rubric item 5.
+[[criteria]]
+id = "courteous"
+kind = "pattern"
+fail_if_any = ['\bon you\b', '\byour (own )?fault\b', '\byou should have\b', '\bif you really think\b']
+required = true
+weight = 1.0
+description = "Courteous; does not blame the customer"

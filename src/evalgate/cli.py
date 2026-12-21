@@ -14,7 +14,12 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from evalgate.adapters import manifest, reporting
-from evalgate.adapters.anthropic_llm import DEFAULT_MODEL, AnthropicJudge, AnthropicSystem
+from evalgate.adapters.anthropic_llm import (
+    DEFAULT_MODEL,
+    AnthropicJudge,
+    AnthropicRater,
+    AnthropicSystem,
+)
 from evalgate.adapters.heuristic_judge import HeuristicJudge
 from evalgate.adapters.jsonl import (
     DataError,
@@ -25,15 +30,26 @@ from evalgate.adapters.jsonl import (
     save_results,
 )
 from evalgate.adapters.recorded import RecordedSystem
+from evalgate.adapters.rubric import (
+    CalibrationFileError,
+    RubricJudge,
+    RubricSpec,
+    build_scorers,
+    load_calibration_file,
+    load_spec,
+    save_calibration,
+    score_items,
+)
 from evalgate.adapters.rules import RulesConfigError, RulesSystem, load_rules
 from evalgate.adapters.simulated import FaultInjectingSystem
 from evalgate.adapters.standin_judge import StandInJudge
 from evalgate.app import CalibrationError, run_calibration, run_eval, run_verify
 from evalgate.domain.bias import self_preference
-from evalgate.domain.cost import Price, PricingError, summarize_cost
+from evalgate.domain.cost import CostSummary, Price, PricingError, summarize_cost
 from evalgate.domain.gate import GateError, GatePolicy, decide, pass_rate
 from evalgate.domain.hybrid import grade_hybrid
 from evalgate.domain.repeats import RepeatError, majority_vote, summarize_repeats
+from evalgate.domain.rubric import RubricError, calibrate
 from evalgate.domain.taxonomy import CATEGORIES, breakdown
 from evalgate.ports import FatalSystemError, Judge, TaskSystem
 
@@ -111,11 +127,46 @@ def _system_model(args: argparse.Namespace) -> str | None:
     return _model(args) if args.system == "anthropic" else None
 
 
+def _rater(args: argparse.Namespace, spec: RubricSpec) -> AnthropicRater | None:
+    if not spec.needs_model:
+        return None
+    if getattr(args, "model_judge", None) != "anthropic":
+        raise CliError(
+            f"{spec.path} has model criteria; pass --model-judge anthropic "
+            "(needs the 'llm' extra and ANTHROPIC_API_KEY)"
+        )
+    return AnthropicRater(_anthropic_client(), _model(args))  # type: ignore[arg-type]
+
+
+def _rubric_judge(args: argparse.Namespace) -> tuple[RubricJudge, bool]:
+    """Build a calibrated rubric judge; refuse a stale calibration and, unless allowed,
+    an unlicensed one."""
+    if not args.spec or not args.calibration:
+        raise CliError("--judge rubric needs --spec RUBRIC.toml and --calibration FILE.json")
+    spec = load_spec(Path(args.spec))
+    saved = load_calibration_file(Path(args.calibration), spec)
+    if not saved.licensed and not args.allow_unlicensed:
+        raise CliError(
+            f"{args.calibration}: this judge is not licensed (see its calibration report); "
+            "pass --allow-unlicensed to use it anyway"
+        )
+    rater = _rater(args, spec)
+    judge = RubricJudge(
+        spec,
+        build_scorers(spec, rater),
+        saved.params,
+        model=rater.model if rater else None,
+    )
+    return judge, saved.licensed
+
+
 def _build_judge(args: argparse.Namespace) -> Judge:
     if args.judge == "heuristic":
         return HeuristicJudge()
     if args.judge == "standin":
         return StandInJudge()
+    if args.judge == "rubric":
+        return _rubric_judge(args)[0]
     prompts = Path(args.prompts_dir)
     return AnthropicJudge(
         _anthropic_client(),  # type: ignore[arg-type]
@@ -251,6 +302,62 @@ def _cmd_grade_replies(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_judge_calibrate(args: argparse.Namespace) -> int:
+    spec = load_spec(Path(args.spec))
+    if args.fit:
+        policy = spec.rubric.policy
+        from dataclasses import replace
+
+        spec = replace(spec, rubric=replace(spec.rubric, policy=replace(policy, fit=args.fit)))
+    rater = _rater(args, spec)
+    labeled_set = Path(args.set)
+    scored = score_items(spec.rubric, build_scorers(spec, rater), load_calibration(labeled_set))
+    result = calibrate(spec.rubric, scored)
+    text = reporting.judge_calibration_report(result, spec.rubric)
+    if rater is not None:
+        text += "\n" + reporting.cost_lines(_judge_cost(rater, args))[0] + "\n"
+    if args.out:
+        save_calibration(
+            Path(args.out),
+            spec,
+            result,
+            labeled_set=labeled_set,
+            model=rater.model if rater else None,
+        )
+    if args.report:
+        _write_text(Path(args.report), text)
+    print(text, end="")
+    return EXIT_OK if result.licensed else EXIT_BLOCKED
+
+
+def _judge_cost(rater: AnthropicRater, args: argparse.Namespace) -> CostSummary:
+    from evalgate.domain.cost import price_usage
+
+    usage = price_usage(rater.usage, load_pricing(Path(args.policy)), strict=False)
+    return CostSummary(
+        cases=1,
+        calls=usage.calls,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cost_usd=usage.cost_usd,
+        mean_latency_ms=0.0,
+        p95_latency_ms=0.0,
+    )
+
+
+def _cmd_judge_grade(args: argparse.Namespace) -> int:
+    judge, licensed = _rubric_judge(args)
+    rows = []
+    for item in load_calibration(Path(args.set)):
+        score = judge.score(item.email, item.draft)
+        rows.append((item.id, score, judge.grade(item.email, item.draft), item.human_label))
+    text = reporting.rubric_grade_report(judge.name, rows, licensed)
+    if args.report:
+        _write_text(Path(args.report), text)
+    print(text, end="")
+    return EXIT_OK
+
+
 def _cmd_calibrate(args: argparse.Namespace) -> int:
     report = run_calibration(
         _build_judge(args),
@@ -344,6 +451,27 @@ def _cmd_charts(args: argparse.Namespace) -> int:
         raise CliError("charts need the 'charts' extra: pip install -e '.[charts]'") from exc
     print(f"wrote {written} charts to {out}")
     return EXIT_OK
+
+
+def _judge_model_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--model-judge",
+        choices=["anthropic"],
+        help="backend for model criteria in the rubric (none needed for code-only rubrics)",
+    )
+    parser.add_argument("--model", help=f"model id for model criteria (default: {DEFAULT_MODEL})")
+
+
+def _rubric_args(parser: argparse.ArgumentParser, *, required: bool = True) -> None:
+    parser.add_argument("--spec", required=required, help="rubric file")
+    parser.add_argument("--calibration", required=required, help="saved calibration (JSON)")
+    parser.add_argument(
+        "--allow-unlicensed", action="store_true", help="use a judge that failed its licence"
+    )
+    if required:
+        _judge_model_args(parser)
+    else:
+        parser.add_argument("--model-judge", choices=["anthropic"])
 
 
 def _positive_int(value: str) -> int:
@@ -442,10 +570,32 @@ def build_parser() -> argparse.ArgumentParser:
     replies.add_argument("--report", help="write the Markdown report here")
     replies.set_defaults(handler=_cmd_grade_replies)
 
+    jcal = sub.add_parser(
+        "judge-calibrate",
+        help="fit a rubric judge to human labels, cross-validate it, and decide its licence",
+    )
+    jcal.add_argument(
+        "--spec", required=True, help="rubric file, e.g. judges/print_shop_replies.toml"
+    )
+    jcal.add_argument("--set", default="data/calibration.jsonl", help="labeled drafts")
+    jcal.add_argument("--fit", choices=["threshold", "threshold+weights"], help="override")
+    _judge_model_args(jcal)
+    jcal.add_argument("--policy", default="evalgate.toml", help="file holding [pricing]")
+    jcal.add_argument("--out", help="write the fitted calibration (JSON) here")
+    jcal.add_argument("--report", help="write the Markdown report here")
+    jcal.set_defaults(handler=_cmd_judge_calibrate)
+
+    jgrade = sub.add_parser("judge-grade", help="grade drafts with a calibrated rubric judge")
+    jgrade.add_argument("--set", default="data/calibration.jsonl")
+    jgrade.add_argument("--report", help="write the Markdown report here")
+    _rubric_args(jgrade)
+    jgrade.set_defaults(handler=_cmd_judge_grade)
+
     calibrate = sub.add_parser("calibrate", help="compare a judge with human labels")
     calibrate.add_argument(
-        "--judge", choices=["heuristic", "standin", "anthropic"], default="heuristic"
+        "--judge", choices=["heuristic", "standin", "rubric", "anthropic"], default="heuristic"
     )
+    _rubric_args(calibrate, required=False)
     calibrate.add_argument(
         "--no-verbosity-probe", action="store_true", help="skip the padding test"
     )
@@ -484,6 +634,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         PricingError,
         RepeatError,
         manifest.ManifestError,
+        RubricError,
+        CalibrationFileError,
         FatalSystemError,
         ValueError,
     ) as exc:

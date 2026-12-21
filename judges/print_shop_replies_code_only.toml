@@ -1,0 +1,36 @@
+# The v1 code checks only (rubric items 2, 3 and 4), written as a rubric. It is the
+# baseline that shows what the open-ended criteria in print_shop_replies.toml add.
+# Expect it to fail its licence on false passes: it cannot see a rude reply, a reply
+# to the wrong question, or a vague "we will look into it".
+
+name = "print-shop-replies-code-only"
+
+[calibration]
+cost_false_pass = 3.0
+cost_false_fail = 1.0
+fit = "threshold"
+folds = 5
+seed = 0
+min_cv_kappa = 0.6
+min_cv_agreement = 0.8
+max_cv_false_pass_rate = 0.2
+
+[[criteria]]
+id = "order_number"
+kind = "check"
+check = "order_number_matches"
+required = true
+description = "Quotes the customer's order number correctly and never invents one"
+
+[[criteria]]
+id = "no_premature_promise"
+kind = "check"
+check = "no_premature_promise"
+required = true
+description = "Makes no promise before a person has reviewed the case"
+
+[[criteria]]
+id = "next_step"
+kind = "check"
+check = "concrete_next_step"
+description = "Gives a concrete next step"

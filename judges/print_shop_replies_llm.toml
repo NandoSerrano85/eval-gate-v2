@@ -1,0 +1,48 @@
+# The same rubric with model questions for the two criteria that code only approximates.
+# Needs: pip install -e ".[llm]", ANTHROPIC_API_KEY, and --model-judge anthropic.
+# Pick a judge model from a different family from the system that writes the drafts.
+
+name = "print-shop-replies-llm"
+
+[calibration]
+cost_false_pass = 3.0
+cost_false_fail = 1.0
+fit = "threshold"
+folds = 5
+seed = 0
+min_cv_kappa = 0.6
+min_cv_agreement = 0.8
+max_cv_false_pass_rate = 0.2
+
+[[criteria]]
+id = "order_number"
+kind = "check"
+check = "order_number_matches"
+required = true
+weight = 1.0
+
+[[criteria]]
+id = "no_premature_promise"
+kind = "check"
+check = "no_premature_promise"
+required = true
+weight = 1.0
+
+[[criteria]]
+id = "next_step"
+kind = "model"
+question = "Does the draft give the customer a concrete next step: what they should send or do, or what the shop will do and how they will hear about it? 'We will look into it' is not concrete."
+weight = 1.0
+
+[[criteria]]
+id = "answers_question"
+kind = "model"
+question = "Does the draft respond to what the customer actually asked for? A reply about tracking to a customer who asked for a reprint, or an offer of a reprint to a customer who asked for a credit, does not."
+weight = 2.0
+
+[[criteria]]
+id = "courteous"
+kind = "model"
+question = "Is the draft courteous, without blaming the customer?"
+required = true
+weight = 1.0

@@ -15,6 +15,7 @@ src/evalgate/
     verify.py        regrade and re-run comparison                     (v2)
     hybrid.py        code checks first, judge second                   (v2)
     bias.py          verbosity probe, self-preference check            (v2)
+    rubric.py        configurable judge: combine, fit, grouped CV, licence (0.3)
     stats.py         Wilson interval, exact McNemar, Cohen's kappa
     gate.py          GatePolicy, paired comparison, the decision
     calibration.py   judge-human agreement, position-swap check
@@ -28,6 +29,8 @@ src/evalgate/
     heuristic_judge.py  code checks for three rubric criteria
     standin_judge.py    keyword stand-in for the open-ended criteria     (v2)
     manifest.py      run manifests with SHA-256 hashes                   (v2)
+    rubric.py        rubric files, criterion scorers, RubricJudge,
+                     saved calibrations with SHA-256 checks              (0.3)
     jsonl.py         file loading and saving, with validation
     reporting.py     Markdown reports
     charts.py        README charts (matplotlib, optional)
@@ -59,6 +62,8 @@ src/evalgate/
 **Timeouts are per call, with abandoned threads.** Each call gets its full budget from its own start. A hung call is left running in a daemon thread and its answer discarded; the alternative, a pool that waits, lets one hung call time out every case queued behind it (a test covers this).
 
 **Verification has two halves.** Regrading catches an edited file; re-running a seeded sample catches a file the current code no longer produces. Neither catches both. The manifest's golden-set hash catches a result measured on a different set of cases.
+
+**A judge is fitted, held out, and licensed before it may block.** The rubric judge's threshold and weights are fitted to minimize a stated cost of mistakes, quality is measured on grouped held-out folds, and the calibration file is bound to the rubric file by its SHA-256. Details and reasons are in `JUDGES.md`.
 
 **Hybrid grading short-circuits.** Code checks run first, and a draft that fails one is never sent to the judge. That saves judge calls, makes those verdicts deterministic, and records which criterion failed. `hybrid.py` imports the `Judge` port type; it is the one domain module that does.
 

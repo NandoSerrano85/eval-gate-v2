@@ -18,6 +18,7 @@ from evalgate.adapters import reporting
 from evalgate.adapters.heuristic_judge import HeuristicJudge
 from evalgate.adapters.jsonl import load_calibration, load_cases, load_predictions
 from evalgate.adapters.recorded import RecordedSystem
+from evalgate.adapters.rubric import build_scorers, load_spec, score_items
 from evalgate.adapters.rules import RulesSystem, load_rules
 from evalgate.adapters.simulated import FaultInjectingSystem
 from evalgate.adapters.standin_judge import StandInJudge
@@ -26,6 +27,7 @@ from evalgate.cli import load_policy, load_pricing
 from evalgate.domain.bias import self_preference
 from evalgate.domain.gate import decide
 from evalgate.domain.hybrid import grade_hybrid
+from evalgate.domain.rubric import calibrate
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -75,7 +77,9 @@ def blocks() -> dict[str, str]:
 
     hybrid = grade_hybrid(HeuristicJudge().criteria, StandInJudge(), items)
     calibration = run_calibration(HeuristicJudge(), items)
+    judge_blocks = _judge_blocks(items)
     return {
+        **judge_blocks,
         "baseline": reporting.run_summary("rules", baseline),
         "gate": _quote(reporting.gate_report(decide(broken, baseline, policy))),
         "cost": _quote(reporting.gate_report(decide(large, small, policy))),
@@ -89,6 +93,45 @@ def blocks() -> dict[str, str]:
         ),
         "hybrid": reporting.hybrid_report(hybrid, self_preference(None, None)),
         "calibration": reporting.calibration_report(calibration),
+    }
+
+
+def _judge_blocks(items: list) -> dict[str, str]:  # type: ignore[type-arg]
+    spec = load_spec(ROOT / "judges/print_shop_replies.toml")
+    scored = score_items(spec.rubric, build_scorers(spec, None), items)
+    full = reporting.judge_calibration_report(calibrate(spec.rubric, scored), spec.rubric)
+
+    code = load_spec(ROOT / "judges/print_shop_replies_code_only.toml")
+    code_scored = score_items(code.rubric, build_scorers(code, None), items)
+    code_report = reporting.judge_calibration_report(
+        calibrate(code.rubric, code_scored), code.rubric
+    )
+    code_head = code_report[: code_report.index("Threshold chosen")].rstrip() + "\n"
+
+    rows = [
+        "| Costs (false pass : false fail) | Fit | In-sample agreement | Held-out agreement "
+        "| Held-out false passes | Fold thresholds | Licensed |",
+        "|---|---|---:|---:|---:|---|---|",
+    ]
+    for fp, ff in ((3.0, 1.0), (1.0, 1.0)):
+        for mode in ("threshold", "threshold+weights"):
+            rubric = replace(
+                spec.rubric,
+                policy=replace(
+                    spec.rubric.policy, cost_false_pass=fp, cost_false_fail=ff, fit=mode
+                ),
+            )
+            c = calibrate(rubric, scored)
+            folds = ", ".join(f"{t:.2f}" for t in c.fold_thresholds)
+            rows.append(
+                f"| {fp:g} : {ff:g} | `{mode}` | {c.in_sample.agreement.successes} of 30 "
+                f"| {c.cross_validated.agreement.successes} of 30 | {c.cv_outcome.false_pass} "
+                f"| {folds} | {'yes' if c.licensed else 'no'} |"
+            )
+    return {
+        "judge": full,
+        "judge-code-only": code_head,
+        "judge-variants": "\n".join(rows) + "\n",
     }
 
 

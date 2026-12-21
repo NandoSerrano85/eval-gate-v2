@@ -11,6 +11,7 @@ from evalgate.domain.gate import GateDecision, format_p, pass_rate
 from evalgate.domain.hybrid import HybridReport
 from evalgate.domain.models import INTENTS, CaseResult
 from evalgate.domain.repeats import RepeatSummary, majority_vote, summarize_repeats
+from evalgate.domain.rubric import JudgeCalibration, Rubric
 from evalgate.domain.stats import Proportion, proportion
 from evalgate.domain.taxonomy import DESCRIPTIONS, FailureBreakdown, breakdown, primary_category
 
@@ -345,4 +346,91 @@ def verify_report(report: VerifyReport, *, results_name: str) -> str:
         ]
         if rr.differed:
             lines += ["", "Did not reproduce: " + ", ".join(rr.differed)]
+    return "\n".join(lines) + "\n"
+
+
+def judge_calibration_report(calibration: JudgeCalibration, rubric: Rubric) -> str:
+    """The calibration of a rubric judge: licence first, then held-out and in-sample quality."""
+    c = calibration
+    p = rubric.policy
+    cv, ins = c.cross_validated, c.in_sample
+    verdict = "LICENSED" if c.licensed else "NOT LICENSED"
+    weights = ", ".join(f"`{cid}` {w:g}" for cid, w in c.params.weights.items())
+    lines = [
+        f"## Judge `{c.rubric_name}`: {verdict}",
+        "",
+        *(f"- Not licensed because {reason}." for reason in c.reasons),
+    ]
+    if c.reasons:
+        lines.append("")
+    lines += [
+        f"Fitted: threshold {c.params.threshold:.3f}; weights {weights}. "
+        f"Fit mode `{p.fit}`. Costs: false pass {p.cost_false_pass:g}, "
+        f"false fail {p.cost_false_fail:g}.",
+        "",
+        "| Evaluation | Agreement | n | 95% interval | Kappa | False passes | False fails "
+        "| Unknown | Cost |",
+        "|---|---:|---:|---|---:|---:|---:|---:|---:|",
+        f"| Held out ({p.folds} folds, grouped) | {_rate(cv.agreement)} | {cv.agreement.n} "
+        f"| {_interval(cv.agreement)} | {cv.kappa:.2f} | {c.cv_outcome.false_pass} "
+        f"| {c.cv_outcome.false_fail} | {c.cv_outcome.unknown} | {c.cv_outcome.cost:g} |",
+        f"| In sample (optimistic) | {_rate(ins.agreement)} | {ins.agreement.n} "
+        f"| {_interval(ins.agreement)} | {ins.kappa:.2f} | {c.in_sample_outcome.false_pass} "
+        f"| {c.in_sample_outcome.false_fail} | {c.in_sample_outcome.unknown} "
+        f"| {c.in_sample_outcome.cost:g} |",
+        "",
+        f"Licence requires, held out: kappa >= {p.min_cv_kappa:.2f}, agreement >= "
+        f"{p.min_cv_agreement:.0%}, false-pass rate <= {p.max_cv_false_pass_rate:.0%}. "
+        f"Held-out false-pass rate: {c.cv_false_pass_rate.successes} of "
+        f"{c.cv_false_pass_rate.n} drafts a person failed ({_rate(c.cv_false_pass_rate)}).",
+        "",
+        "Threshold chosen in each fold: "
+        + ", ".join(f"{t:.3f}" for t in c.fold_thresholds)
+        + ". A threshold that moves between folds means the fit depends on which drafts "
+        "it saw.",
+    ]
+    if cv.disagreements:
+        lines += ["", "Held-out disagreements: " + ", ".join(cv.disagreements)]
+    lines += [
+        "",
+        "Each criterion on its own (score of 0.5 or more counts as a pass):",
+        "",
+        "| Criterion | Agrees with human | Kappa | Drafts it fails | Of those, a person passed "
+        "| Unscored |",
+        "|---|---:|---:|---:|---:|---:|",
+        *(
+            f"| `{d.id}` | {d.agreement.successes} of {d.agreement.n} | {d.kappa:.2f} "
+            f"| {d.fails} | {d.wrongly_fails} | {d.unscored} |"
+            for d in c.criteria
+        ),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def rubric_grade_report(
+    judge_name: str,
+    rows: Sequence[tuple[str, float | None, str, str | None]],
+    licensed: bool,
+) -> str:
+    """Per-draft verdicts of a rubric judge: id, score, verdict, human label if known."""
+    lines = [
+        f"Judge: `{judge_name}` ({'licensed' if licensed else 'NOT licensed'}). "
+        f"Drafts: {len(rows)}.",
+        "",
+        "| Draft | Score | Verdict | Human label |",
+        "|---|---:|---|---|",
+    ]
+    for item_id, score, verdict, human in rows:
+        shown = "n/a" if score is None else f"{score:.3f}"
+        lines.append(f"| {item_id} | {shown} | {verdict} | {human or ''} |")
+    labeled = [(v, h) for _, _, v, h in rows if h is not None]
+    if labeled:
+        agreed = sum(v == h for v, h in labeled)
+        p = proportion(agreed, len(labeled))
+        lines += [
+            "",
+            f"Agreement with the labels in this file: {agreed} of {len(labeled)} "
+            f"({_rate(p)}; 95% interval {_interval(p)}). If this is the calibration set, "
+            "the number is in sample and optimistic.",
+        ]
     return "\n".join(lines) + "\n"

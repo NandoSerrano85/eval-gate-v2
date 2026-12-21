@@ -21,6 +21,7 @@ The task under test is small on purpose: classify a customer email to an online 
   5. [Replayable results](#5-replayable-results)
   6. [Hybrid grading](#6-hybrid-grading)
   7. [Judge calibration and bias](#7-judge-calibration-and-bias)
+  8. [A judge calibrated for your use case](#8-a-judge-calibrated-for-your-use-case)
 - [How the gate decides](#how-the-gate-decides)
 - [File formats](#file-formats)
 - [Architecture](#architecture)
@@ -90,6 +91,7 @@ make demos           # four demos; each succeeds only if the gate does what it s
                      #   demo-verify   the baseline results file reproduces
 make grade-replies   # hybrid grading of the 30 reply drafts
 make calibrate       # judge vs human labels, position-swap check, padding probe
+make judge           # calibrate the configurable rubric judges: one licensed, one not
 make check           # ruff, mypy --strict, ~290 tests with branch coverage
 make charts readme   # redraw the charts and regenerate every number in this file
 ```
@@ -117,6 +119,8 @@ evalgate summarize      print the summary of an existing results file
 evalgate verify         regrade a results file and re-run a seeded sample of it
 evalgate grade-replies  hybrid grading of reply drafts: code checks, then a judge
 evalgate calibrate      judge vs human labels, position-swap check, padding probe
+evalgate judge-calibrate  fit a rubric judge to your labels, cross-validate it, license it
+evalgate judge-grade    grade drafts with a calibrated rubric judge
 evalgate charts         render the README charts from results files
 ```
 
@@ -153,7 +157,15 @@ Exit codes for every command: **0** success, **1** the gate blocked the change o
 
 ### `calibrate`
 
-`--judge {heuristic,standin,anthropic}`, `--set PATH`, `--no-verbosity-probe`, `--report PATH`.
+`--judge {heuristic,standin,rubric,anthropic}`, `--set PATH`, `--no-verbosity-probe`, `--report PATH`. With `--judge rubric`, also `--spec` and `--calibration`.
+
+### `judge-calibrate`
+
+`--spec RUBRIC.toml` (required), `--set PATH` (labeled drafts), `--fit {threshold,threshold+weights}` (overrides the file), `--model-judge anthropic` and `--model ID` (only for rubrics with model criteria), `--out CALIBRATION.json`, `--report PATH`. Exits 1 when the judge is not licensed.
+
+### `judge-grade`
+
+`--spec`, `--calibration` (both required), `--set PATH`, `--allow-unlicensed`, `--model-judge`, `--model`, `--report PATH`. Refuses a calibration whose rubric file has changed.
 
 ## Walkthrough with real output
 
@@ -427,6 +439,86 @@ Why the self-preference check matters here specifically: in the PLE hackathon th
 
 The 30 drafts are 15 pairs written for the same 15 emails, so they are not 30 independent samples. The interval treats them as independent and is therefore narrower than it should be [3].
 
+### 8. A judge calibrated for your use case
+
+The judges above have a fixed rule. A **rubric judge** is defined per use case in a TOML file (`judges/*.toml`): a list of criteria, each a code check, a regular-expression pattern, or a yes/no question put to a model, each with a weight and optionally marked required. `judge-calibrate` then fits it to your labeled drafts:
+
+1. Every draft is scored once on every criterion (one model call per model criterion per draft).
+2. The pass threshold (optionally also the weights) is chosen to minimize the **cost of the judge's mistakes**, with costs you set. Here a false pass, sending a bad reply to a customer, costs 3 and a false fail costs 1.
+3. Quality is measured **held out**: 5 folds, with the two drafts written for the same email always in the same fold, so the judge is never scored on an email it was tuned on.
+4. The judge is **licensed** to block merges only if the held-out kappa, agreement and false-pass rate meet the bar written in the rubric file.
+5. The calibration is saved with the SHA-256 of the rubric file and the labeled set. Edit the rubric and the old calibration refuses to load.
+
+The full method, how to read the reports, and a step-by-step guide to building a judge for a new use case are in [docs/JUDGES.md](docs/JUDGES.md).
+
+The three code checks from v1, written as a rubric (`judges/print_shop_replies_code_only.toml`), are **not** licensed:
+
+<!-- BEGIN:judge-code-only -->
+## Judge `print-shop-replies-code-only`: NOT LICENSED
+
+- Not licensed because held-out false-pass rate 26.7% is above the allowed 20.0%.
+
+Fitted: threshold 1.000; weights `order_number` 1, `no_premature_promise` 1, `next_step` 1. Fit mode `threshold`. Costs: false pass 3, false fail 1.
+
+| Evaluation | Agreement | n | 95% interval | Kappa | False passes | False fails | Unknown | Cost |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| Held out (5 folds, grouped) | 86.7% | 30 | 70.3% to 94.7% | 0.73 | 4 | 0 | 0 | 12 |
+| In sample (optimistic) | 86.7% | 30 | 70.3% to 94.7% | 0.73 | 4 | 0 | 0 | 12 |
+
+Licence requires, held out: kappa >= 0.60, agreement >= 80%, false-pass rate <= 20%. Held-out false-pass rate: 4 of 15 drafts a person failed (26.7%).
+<!-- END:judge-code-only -->
+
+The full offline rubric (`judges/print_shop_replies.toml`) adds a vagueness pattern, a topic check and a courtesy pattern, and is licensed:
+
+<!-- BEGIN:judge -->
+## Judge `print-shop-replies`: LICENSED
+
+Fitted: threshold 1.000; weights `order_number` 1, `no_premature_promise` 1, `next_step` 1, `not_vague` 1, `answers_question` 1, `courteous` 1. Fit mode `threshold`. Costs: false pass 3, false fail 1.
+
+| Evaluation | Agreement | n | 95% interval | Kappa | False passes | False fails | Unknown | Cost |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| Held out (5 folds, grouped) | 93.3% | 30 | 78.7% to 98.2% | 0.87 | 2 | 0 | 0 | 6 |
+| In sample (optimistic) | 93.3% | 30 | 78.7% to 98.2% | 0.87 | 2 | 0 | 0 | 6 |
+
+Licence requires, held out: kappa >= 0.60, agreement >= 80%, false-pass rate <= 20%. Held-out false-pass rate: 2 of 15 drafts a person failed (13.3%).
+
+Threshold chosen in each fold: 1.000, 1.000, 1.000, 1.000, 1.000. A threshold that moves between folds means the fit depends on which drafts it saw.
+
+Held-out disagreements: c05a, c14a
+
+Each criterion on its own (score of 0.5 or more counts as a pass):
+
+| Criterion | Agrees with human | Kappa | Drafts it fails | Of those, a person passed | Unscored |
+|---|---:|---:|---:|---:|---:|
+| `order_number` | 20 of 30 | 0.33 | 5 | 0 | 0 |
+| `no_premature_promise` | 19 of 30 | 0.27 | 4 | 0 | 0 |
+| `next_step` | 25 of 30 | 0.67 | 10 | 0 | 0 |
+| `not_vague` | 16 of 30 | 0.07 | 1 | 0 | 0 |
+| `answers_question` | 18 of 30 | 0.20 | 3 | 0 | 0 |
+| `courteous` | 16 of 30 | 0.07 | 1 | 0 | 0 |
+<!-- END:judge -->
+
+What the reports say:
+
+- **Adding the open-ended criteria earns the licence.** False passes on held-out drafts fall from 4 of 15 to 2 of 15, under the 20% limit.
+- **Calibration rediscovered the rubric's own rule.** The fitted threshold is 1.0, so every criterion must pass, which is what `prompts/rubric.md` says in words. Nobody told the fit that.
+- **Held-out equals in-sample here**, because the threshold was the same in every fold. That is the stable case.
+- **Each criterion catches a different slice, and none fails a draft a person passed** (the last-but-one column is all zeros). A criterion with a non-zero count there is wrong or too strict, and no threshold can fix it.
+- **The two remaining misses (c05a, c14a) need a model.** One quotes the customer's zip code as an order number; the other offers a reprint to a customer who asked for a credit. `judges/print_shop_replies_llm.toml` puts those criteria to a model; run it with `--model-judge anthropic`.
+
+Why held-out evaluation and costs matter, on the same rubric and the same 30 drafts:
+
+<!-- BEGIN:judge-variants -->
+| Costs (false pass : false fail) | Fit | In-sample agreement | Held-out agreement | Held-out false passes | Fold thresholds | Licensed |
+|---|---|---:|---:|---:|---|---|
+| 3 : 1 | `threshold` | 28 of 30 | 28 of 30 | 2 | 1.00, 1.00, 1.00, 1.00, 1.00 | yes |
+| 3 : 1 | `threshold+weights` | 28 of 30 | 28 of 30 | 2 | 1.00, 1.00, 1.00, 1.00, 1.00 | yes |
+| 1 : 1 | `threshold` | 28 of 30 | 26 of 30 | 4 | 0.92, 0.92, 0.92, 0.75, 0.92 | no |
+| 1 : 1 | `threshold+weights` | 28 of 30 | 25 of 30 | 5 | 0.69, 0.69, 0.69, 0.50, 0.50 | no |
+<!-- END:judge-variants -->
+
+In-sample agreement is 28 of 30 in every row. Only the held-out column tells them apart. With equal costs, one fold settles on a more lenient threshold and lets bad drafts through. Letting the fit choose weights as well adds freedom that fits the training drafts and does worse on held-out ones (25 of 30). On 30 labels, fit the threshold only.
+
 ## How the gate decides
 
 The gate blocks a change when **any** of these holds. Thresholds live in `[gate]` in `evalgate.toml` and are reviewed like code.
@@ -568,6 +660,7 @@ src/evalgate/
     verify.py            regrade, compare_rerun                                 (v2)
     hybrid.py            grade_hybrid: code checks then judge                   (v2)
     bias.py              verbosity_probe, model_family, self_preference         (v2)
+    rubric.py            rubric judge: combine, fit, grouped CV, licence         (0.3)
     stats.py             Wilson interval, exact McNemar, Cohen's kappa
     gate.py              GatePolicy, paired comparison, the decision
     calibration.py       judge-human agreement, position-swap check
@@ -581,6 +674,7 @@ src/evalgate/
     heuristic_judge.py   code checks for three rubric criteria
     standin_judge.py     keyword stand-in for the two open-ended criteria      (v2)
     manifest.py          run manifests with SHA-256 hashes                      (v2)
+    rubric.py            rubric files, criterion scorers, RubricJudge, saved calibrations (0.3)
     jsonl.py             loading and saving with validation
     reporting.py         Markdown reports
     charts.py            README charts (matplotlib, optional)
@@ -672,6 +766,7 @@ The full plan, with what breaks first at each stage, is in [docs/SCALING.md](doc
 - **Property tests** (Hypothesis) for invariants such as "the interval always brackets the point estimate" and "a change that only fixes cases is never blocked for regression".
 - **Reference cross-checks.** The hand-written Wilson interval, exact McNemar test and Cohen's kappa are compared with SciPy, statsmodels and scikit-learn across hundreds of random inputs. The harness has no numerical dependency at run time; these tests are why that is safe.
 - **Run-loop tests** (`tests/test_run.py`): an exception becomes a scored crash; `FatalSystemError` stops serial and parallel runs; a hung case times out without holding up the cases after it; result order is stable with any number of workers; latency is recorded only for model calls; an unpriced model stops the run.
+- **Rubric judge tests** (`tests/test_rubric.py`, `tests/test_rubric_adapter.py`): required criteria fail a draft whatever its score; costs move the threshold the right way; ties lean to the cheaper mistake; weight fitting beats written weights when it should; folds never split a group; unknowns cost the costlier mistake; every malformed rubric file is rejected with a clear message; an edited rubric refuses its old calibration; an unlicensed judge is refused; the committed calibration matches a fresh one.
 - **Bias tests** (`tests/test_bias.py`): the padding probe catches a length-biased judge and a length-penalizing one; model families are matched for every family in the PLE model list.
 - **Verify tests**: a hand-edited verdict, changed labels, unknown and missing cases, a changed golden set and a changed system are each caught; the sample is reproducible from its seed.
 - **End-to-end tests** run the real CLI over the committed data for every command and demo, including byte-identical repeated runs and replay.
@@ -711,6 +806,7 @@ Retrieved 2026-12-14 to 2026-12-21. Each claim in this README and in `docs/` tha
 9. GitHub Docs. "Securely using pull_request_target." https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target
 10. GitHub Blog. "Supercharging GitHub Actions with Job Summaries." 2022. https://github.blog/news-insights/product-news/supercharging-github-actions-with-job-summaries/
 11. Kaggle. "Google - Agent Harness on Physical-Engineering's Last Exam" (overview, evaluation and submission requirements). Retrieved 2026-12-21. https://www.kaggle.com/competitions/physical-engineerings-last-exam
+12. Landis, J. R., Koch, G. G. "The Measurement of Observer Agreement for Categorical Data." *Biometrics* 33(1), 159-174, 1977. https://doi.org/10.2307/2529310
 
 Further sources for the statistics (Wilson 1927, McNemar 1947, Cohen 1960) are listed in [docs/METHODS.md](docs/METHODS.md).
 
