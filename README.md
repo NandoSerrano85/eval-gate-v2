@@ -69,7 +69,7 @@ The PLE hackathon [11] asks entrants to build agent harnesses for long engineeri
 | 1 | Write-ups must show a **failure breakdown**, not just a score | Every failing case gets one primary category (crash, no output, invalid label, wrong intent, hallucinated, missed or wrong order number). Reports count failures per category; the gate groups newly broken cases by category | `domain/taxonomy.py` |
 | 2 | **Verification scripts where possible, an LLM judge only for open-ended output**, and say which judge was used | `grade-replies` runs code checks first and calls the judge only when they all pass. Each grade records whether code or the judge decided it, and the report names the judge | `domain/hybrid.py` |
 | 3 | Rank on **score against cost** | Every prediction carries calls, tokens, latency and cost. Reports show cost per case and p95 latency. The gate blocks a cost rise that is not paid for by a significant quality rise | `domain/cost.py`, `gate.py` |
-| 4 | Run each entry **three times** and average | `--repeats N` runs every case N times. Reports show the pass rate of each run, the spread and the flaky cases. The gate uses a per-case majority vote and blocks when too many cases flip | `domain/repeats.py` |
+| 4 | Run each entry **three times** and average | `--repeats N` runs every case N times. Reports show the pass rate of each run, the spread, the flaky cases and pass^k (the chance a case passes k runs in a row). The gate uses a per-case majority vote and blocks when the change makes significantly more cases flaky than the baseline run the same number of times | `domain/repeats.py` |
 | 5 | **Crashes and timeouts score zero** | Any exception from the system becomes a `crash:` failure on that case; `--timeout-s` turns a slow case into a `timeout:` failure. Neither is ever skipped. Too many of them block on their own | `app.py` |
 | 6 | **Re-score committed artifacts and re-run a random sample** | `verify` recomputes every verdict from its recorded prediction (catches a hand-edited file), checks the golden set's SHA-256 against the run manifest, and re-runs a seeded sample (catches a file the system no longer produces) | `domain/verify.py`, `adapters/manifest.py` |
 | 7 | The benchmark's judge is **one of the models entrants can use**, the textbook setup for self-preference bias | Calibration adds a **padding probe** for verbosity bias beside v1's position-swap check, and `grade-replies` refuses a judge from the same model family as the system it grades unless told otherwise | `domain/bias.py` |
@@ -87,10 +87,11 @@ make demos           # four demos; each succeeds only if the gate does what it s
                      #   demo-blocked  a broken rules change is blocked
                      #   demo-cost     a 5x costlier change that fixes 2 cases is blocked
                      #   demo-flaky    a noisy, crashing system run 5 times is blocked
+                     #                 against the noise-free rules, also run 5 times
                      #   demo-verify   the baseline results file reproduces
 make grade-replies   # hybrid grading of the 30 reply drafts
 make calibrate       # judge vs human labels, position-swap check, padding probe
-make check           # ruff, mypy --strict, ~290 tests with branch coverage
+make check           # ruff, mypy --strict, ~320 tests with branch coverage
 make charts readme   # redraw the charts and regenerate every number in this file
 ```
 
@@ -141,7 +142,7 @@ Exit codes for every command: **0** success, **1** the gate blocked the change o
 
 ### `gate`
 
-`--candidate PATH` (required), `--baseline PATH` (omit to apply only the absolute checks), `--policy PATH`, `--report PATH`. Either run may contain repeats.
+`--candidate PATH` (required), `--baseline PATH` (omit to apply only the absolute checks), `--policy PATH`, `--report PATH`. Either run may contain repeats, but both must have the same number: a majority of five and a single draw are not the same measurement. When both results files have a manifest beside them, the gate also refuses runs measured on different golden sets.
 
 ### `verify`
 
@@ -230,6 +231,8 @@ What the numbers say:
 >
 > Paired comparison on the same 60 cases: 26 broken, 3 fixed, 26 pass in both, 5 fail in both. Change in pass rate: -38.3 points. Exact McNemar p<0.001.
 >
+> Sensitivity: with 60 cases, 48.3% of them differing between the runs, the paired test catches a real drop of about 25.1 points or more 80% of the time at alpha=0.05 (normal approximation). A smaller real drop can pass as noise.
+>
 > Newly failing: g006, g008, g014, g016, g019, g020, g022, g024, g027, g029, g032, g033, g034, g035, g036, g038, g042, g043, g044, g045, g047, g048, g049, g050, g054, g060
 >
 > Newly passing: g004, g010, g011
@@ -265,12 +268,14 @@ Two **synthetic** recorded runs (`examples/recorded/`) stand in for a small and 
 >
 > Paired comparison on the same 60 cases: 0 broken, 2 fixed, 52 pass in both, 6 fail in both. Change in pass rate: +3.3 points. Exact McNemar p=0.500.
 >
+> Sensitivity: with 60 cases, assuming 10% of them differ between the runs (3.3% did here; 10% is the planning floor), the paired test catches a real drop of about 11.4 points or more 80% of the time at alpha=0.05 (normal approximation). A smaller real drop can pass as noise.
+>
 > Newly passing: g004, g010
 >
-> | Run | Calls | Tokens per case | Cost per case | Total cost | p95 latency |
-> |---|---:|---:|---:|---:|---:|
-> | Baseline | 60 | 466 | $0.00056 | $0.0337 | 628 ms |
-> | Candidate | 60 | 466 | $0.00281 | $0.1686 | 1,398 ms |
+> | Run | Model | Calls | Tokens per case | Cost per case | Total cost | p95 latency |
+> |---|---|---:|---:|---:|---:|---:|
+> | Baseline | `demo-small` | 60 | 466 | $0.00056 | $0.0337 | 628 ms |
+> | Candidate | `demo-large` | 60 | 466 | $0.00281 | $0.1686 | 1,398 ms |
 <!-- END:cost -->
 
 ![Pass rate against cost per case](docs/images/score-vs-cost.png)
@@ -290,6 +295,8 @@ Cost: no model calls were made (offline system), so cost is $0.
 
 Repeats: 5 runs of 60 cases. Pass rate per run: 76.7%, 80.0%, 73.3%, 75.0%, 70.0% (mean 75.0%, standard deviation 3.7 points, spread 10.0 points). Flaky cases (verdict changed between runs): 30 (50.0%).
 
+Consistency (pass^k, the estimated chance a case passes k runs in a row): pass^1 75.0%, pass^2 64.2%, pass^3 54.2%, pass^4 45.0%, pass^5 36.7%. pass^1 is the mean pass rate; pass^5 is the share of cases that passed every run.
+
 Flaky: g001, g002, g006, g008, g009, g012, g013, g014, g015, g016, g017, g020, g022, g026, g027, g028, g030, g032, g033, g035, g038, g040, g041, g042, g045, g046, g047, g048, g051, g054
 
 The tables above use one verdict per case: pass if it passed in more than half of the runs.
@@ -300,8 +307,9 @@ The tables above use one verdict per case: pass if it passed in more than half o
 <!-- BEGIN:flaky-gate -->
 > ## Eval gate: BLOCKED
 >
-> - Blocked because 30 of 60 cases (50.0%) changed verdict across 5 runs, above the allowed 10.0%.
+> - Blocked because the flaky share rose 50.0 points over the baseline at the same 5 runs (30 newly flaky, 0 newly stable; exact McNemar p<0.001), significant at alpha=0.05.
 > - Note: 10 of 300 case runs crashed or timed out (3.3%); each counts as a failed case.
+> - Note: 30 of 60 cases (50.0%) changed verdict across 5 runs, above the reference 10.0%; this share grows with the number of runs, so it blocks only as a rise over a baseline run the same number of times.
 >
 > | Run | Passed | n | Rate | 95% interval |
 > |---|---:|---:|---:|---|
@@ -310,14 +318,24 @@ The tables above use one verdict per case: pass if it passed in more than half o
 >
 > Paired comparison on the same 60 cases: 0 broken, 0 fixed, 52 pass in both, 8 fail in both. Change in pass rate: +0.0 points. Exact McNemar p=1.000.
 >
-> Candidate repeats: 5 runs, pass rate mean 75.0% (spread 10.0 points), 30 flaky cases.
+> Sensitivity: with 60 cases, assuming 10% of them differ between the runs (0.0% did here; 10% is the planning floor), the paired test catches a real drop of about 11.4 points or more 80% of the time at alpha=0.05 (normal approximation). A smaller real drop can pass as noise.
+>
+> Baseline repeats: 5 runs, pass rate mean 86.7% (spread 0.0 points), 0 flaky cases, passed every run (pass^5) 86.7%.
+>
+> Candidate repeats: 5 runs, pass rate mean 75.0% (spread 10.0 points), 30 flaky cases, passed every run (pass^5) 36.7%.
+>
+> Flakiness compared case by case at the same 5 runs: 30 newly flaky, 0 newly stable. Change in flaky share: +50.0 points. Exact McNemar p<0.001.
+>
+> Newly flaky: g001, g002, g006, g008, g009, g012, g013, g014, g015, g016, g017, g020, g022, g026, g027, g028, g030, g032, g033, g035, g038, g040, g041, g042, g045, g046, g047, g048, g051, g054
 <!-- END:flaky-gate -->
 
 What this shows:
 
 - **A single run would have misled in either direction.** The same system scored anywhere from 70% to 80% depending on which run you happened to look at, a 10-point spread. One run at 70% would have failed the 80% floor; another at 80% would have passed it.
 - **Majority vote recovers the stable verdict.** The gate uses one verdict per case: pass if it passed in more than half of the runs (a tie counts as a failure, so noise can never be rounded up into a pass). Here that gives 52 of 60, exactly the noise-free baseline, because the simulated faults are independent across runs. Real model errors are often *correlated* (the same hard case fails every time), so with a real model the vote removes less noise than this, and the flaky-case count is the more important number.
-- **The gate blocks on unreliability, not on the score.** Quality, by majority vote, is unchanged. The block comes from 30 of 60 cases changing verdict between runs, against an allowed 10%. A system whose answer to the same question changes half the time is not shippable even if it is right on average.
+- **pass^k says what a customer sees.** The vote says 87% of cases are right "on average". pass^5 says only 37% of cases came out right in all five runs. A customer who asks twice gets a consistent right answer for about 64% of cases (pass^2). pass^k is estimated without bias from the n runs with C(c, k) / C(n, k) per case, as in tau-bench [12]; the plug-in (c/n)^k overstates it.
+- **The gate blocks on unreliability, not on the score.** Quality, by majority vote, is unchanged. The block comes from 30 cases that were stable in the baseline and flaky in the candidate, with none going the other way (exact McNemar p<0.001). A system whose answer to the same question changes half the time is not shippable even if it is right on average.
+- **Why the baseline is run five times too.** A case that passes with probability p looks flaky in k runs with probability 1 − p^k − (1 − p)^k, which grows with k. A fixed limit on the flaky share would therefore block an *unchanged* system more often the more carefully it is measured: a case right 90% of the time looks flaky in 27% of 3-run sets and 41% of 5-run sets. The gate instead compares each case's flaky/stable status against a baseline run the same number of times, and refuses runs with different repeat counts. The absolute share is still printed, as a note.
 - **Crashes are counted, not skipped.** Ten of 300 calls raised. Each became a failed case with a `crash:` error. That is 3.3%, under the 5% limit, so it is reported as a note; above the limit it would block on its own.
 
 **Crash versus fatal.** Not every exception should become a failed case. A wrong API key or an unknown model id will fail every call the same way, and recording it as 60 failures would produce a believable, wrong pass rate. Adapters raise `FatalSystemError` for those, and the run stops. The Anthropic adapter maps the SDK's authentication, permission and not-found errors to it by class name, so the module never imports the SDK. Every other exception, including timeouts and server errors, is data.
@@ -331,7 +349,7 @@ A results file is a claim ("this system scored 87%"). `evalgate verify` makes it
 1. **Regrade.** Every row's grader verdicts are recomputed from its recorded prediction and the golden label. A file whose `intent_ok` was edited by hand, or whose labels no longer match the golden set, fails.
 2. **Re-run a sample.** A seeded random sample of cases goes through the system again. For a deterministic system every sampled case must reproduce its verdict *and* its predicted intent and order number (matching the verdict alone would let a system be right for a different reason). For a sampling LLM, `--min-match` sets a tolerance.
 
-Each `run` also writes a manifest with the SHA-256 of the golden set and the system config. `verify` refuses a results file whose golden set has changed since the run.
+Each `run` also writes a manifest with the SHA-256 of the golden set and the system config, the git commit it ran at, and the model ids that answered. `verify` refuses a results file whose golden set has changed since the run, and `gate` refuses to compare two runs whose manifests show different golden sets (same case ids with edited text or labels would otherwise slip through).
 
 An honest file:
 
@@ -437,15 +455,17 @@ The gate blocks a change when **any** of these holds. Thresholds live in `[gate]
 | 2 | Drop from the baseline larger than `max_drop` | 5 points | On 60 cases a real regression rarely reaches significance |
 | 3 | Any drop with exact McNemar p below `alpha` | 0.05 | On a larger set, catches a small but consistent regression |
 | 4 | Crash or timeout share above `max_crash_rate` | 5% | An unreliable system is not shippable even when its answers are right |
-| 5 | Flaky-case share above `max_flaky_share` (repeats only) | 10% | A verdict that changes between runs is not a verdict |
+| 5 | More cases newly flaky than newly stable against the baseline, with exact McNemar p below `alpha` (repeats only) | 0.05 | A verdict that changes between runs is not a verdict. Compared case by case at equal repeats, because the flaky share of an unchanged system grows with the number of runs |
 | 6 | Cost per case up more than `max_cost_increase` **without** a significant pass-rate rise | 25% | Extra spend has to buy measurable quality |
 | 7 | Cost per case above `max_cost_per_case` | off (0) | An absolute budget, including for a move from a free system to a paid one |
 
-With repeats, rules 1 to 3 use one verdict per case by majority vote, and rules 4, 6 and 7 count every case run. A drop that trips neither rule 2 nor rule 3 is printed as a warning instead of being hidden, and so is a crash rate or flaky share under its limit.
+With repeats, rules 1 to 3 use one verdict per case by majority vote, and rules 4, 6 and 7 count every case run. A drop that trips neither rule 2 nor rule 3 is printed as a warning instead of being hidden, and so is a crash rate under its limit, a flaky share above `max_flaky_share` (10%, a reference that never blocks on its own) and a rise in flakiness that is not significant. Rule 5 has no fixed-size limit beside the test, unlike rule 2: flakiness exists only in a stochastic system, so its observed change is always partly noise. In a simulation at 60 cases, a 10-point limit on the rise falsely blocked an unchanged noisy system 3 to 12% of the time, and the paired test alone 1 to 2%.
 
 **Why paired.** Both runs see the same cases, and only the cases where they disagree carry information about which is better. Miller recommends inference on question-level paired differences over comparing two summary rates [3], and Dietterich found McNemar's test to be the one with acceptable Type I error among the tests that need a single run [5]. The exact binomial form is used because the discordant count is small.
 
 **What 60 cases can and cannot show.** With no fixes to offset them, six newly broken cases are needed before the exact test reaches p < 0.05 (p = 0.031); five gives p = 0.0625. On 60 cases six is a ten-point drop, which is why `max_drop` exists.
+
+**Every report says what it could not have seen.** Below the paired comparison, the report prints the smallest real drop the paired test would catch 80% of the time: about (z<sub>1−α/2</sub> + z<sub>0.8</sub>) · √(ψ / n), where ψ is the share of cases that differ between the runs (Connor's approximation for McNemar's test [13]). ψ is floored at 10%: two runs of a deterministic system can agree on every case, which would make any drop look detectable. At 60 cases and 10% that is about 11 points. A "not significant" verdict on a 4-point drop then reads as what it is: a drop this gate could not have seen, not evidence that nothing changed.
 
 **The policy comes from the base commit.** In CI the thresholds are read from the base branch, so a pull request cannot loosen the threshold it is judged by. Loosening one is its own reviewed change.
 
@@ -477,10 +497,11 @@ With repeats, rules 1 to 3 use one verdict per case by majority vote, and rules 
 
 ```json
 {"cases": 60, "config_path": "systems/rules.toml", "config_sha256": "b337...", "evalgate_version": "0.2.0",
- "golden_path": "data/golden.jsonl", "golden_sha256": "b2ed...", "repeats": 1, "system": "rules"}
+ "git_commit": "8bfa855...", "git_dirty": false, "golden_path": "data/golden.jsonl",
+ "golden_sha256": "b2ed...", "models": [], "repeats": 1, "system": "rules"}
 ```
 
-No timestamp, so two runs of a deterministic system write byte-identical manifests.
+`git_commit` and `git_dirty` record the commit of the working directory and whether tracked files had uncommitted changes (both `null` outside a git repository). `models` lists the model ids the provider reported, so a moving alias that resolved to a new snapshot shows up even when the configuration did not change. Manifests written before these fields existed still load. No timestamp, so two runs of a deterministic system at the same commit write byte-identical manifests.
 
 **Policy and prices** (`evalgate.toml`): the `[gate]` table holds the seven thresholds above. `[pricing."<model id>"]` holds `input_per_mtok` and `output_per_mtok` in US dollars per million tokens, keyed by the model id an adapter reports. The committed prices are placeholders for `demo-small` and `demo-large`.
 
@@ -666,7 +687,7 @@ The full plan, with what breaks first at each stage, is in [docs/SCALING.md](doc
 
 ## Tests and verification
 
-`make check` runs about 290 tests, reports branch coverage (about 99% at the time of writing) and enforces a 90% floor.
+`make check` runs about 320 tests, reports branch coverage (about 99% at the time of writing) and enforces a 90% floor.
 
 - **Unit tests** for every grader, statistic, category, cost rule, repeat rule and gate rule, including each new gate rule blocking and each one passing.
 - **Property tests** (Hypothesis) for invariants such as "the interval always brackets the point estimate" and "a change that only fixes cases is never blocked for regression".
@@ -711,6 +732,8 @@ Retrieved 2026-12-14 to 2026-12-21. Each claim in this README and in `docs/` tha
 9. GitHub Docs. "Securely using pull_request_target." https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target
 10. GitHub Blog. "Supercharging GitHub Actions with Job Summaries." 2022. https://github.blog/news-insights/product-news/supercharging-github-actions-with-job-summaries/
 11. Kaggle. "Google - Agent Harness on Physical-Engineering's Last Exam" (overview, evaluation and submission requirements). Retrieved 2026-12-21. https://www.kaggle.com/competitions/physical-engineerings-last-exam
+12. Yao, S., Shinn, N., Razavi, P., Narasimhan, K. "τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains." 2024. arXiv:2406.12045. https://arxiv.org/abs/2406.12045 (cited for the pass^k definition and estimator; not re-opened for this change)
+13. Connor, R. J. "Sample Size for Testing Differences in Proportions for the Paired-Sample Design." *Biometrics* 43(1), 207-211, 1987. (cited from standard references; not re-opened)
 
 Further sources for the statistics (Wilson 1927, McNemar 1947, Cohen 1960) are listed in [docs/METHODS.md](docs/METHODS.md).
 

@@ -11,7 +11,7 @@ src/evalgate/
     graders.py       intent match, order-number match
     taxonomy.py      failure categories and breakdowns                 (v2)
     cost.py          prices, cost per prediction, cost summaries       (v2)
-    repeats.py       repeated runs, flakiness, majority vote           (v2)
+    repeats.py       repeated runs, flakiness, majority vote, pass^k   (v2)
     verify.py        regrade and re-run comparison                     (v2)
     hybrid.py        code checks first, judge second                   (v2)
     bias.py          verbosity probe, self-preference check            (v2)
@@ -27,7 +27,7 @@ src/evalgate/
     simulated.py     seeded fault injection for demos and tests          (v2)
     heuristic_judge.py  code checks for three rubric criteria
     standin_judge.py    keyword stand-in for the open-ended criteria     (v2)
-    manifest.py      run manifests with SHA-256 hashes                   (v2)
+    manifest.py      run manifests: hashes, git commit, model ids        (v2)
     jsonl.py         file loading and saving, with validation
     reporting.py     Markdown reports
     charts.py        README charts (matplotlib, optional)
@@ -52,13 +52,17 @@ src/evalgate/
 
 **One verdict per case, by majority vote.** With repeats, the paired test needs one outcome per case. A case passes when it passed in more than half of its runs, and a tie fails, so noise is never rounded up. The record kept for a case is a real one from a run that agrees with the majority, so reports never show a prediction the system did not make. Crashes and cost are counted over every run, not the vote.
 
+**Flakiness is compared at equal repeats, never against a fixed share.** A case that passes with probability p looks flaky in k runs with probability 1 - p^k - (1 - p)^k, so the flaky share of an unchanged system grows with k. A fixed limit would block more the more carefully a system is measured. The gate therefore refuses runs with different repeat counts and blocks only when more cases became flaky than became stable against the baseline, by the exact McNemar test. The absolute share is reported as a note. There is no fixed-size limit on the rise as there is on the pass-rate drop (`max_drop`): flakiness exists only in a stochastic system, so a raw rise is always partly noise, and in simulation a 10-point limit falsely blocked an unchanged system several times as often as the test alone.
+
+**The report states the gate's blind spot.** Each paired comparison prints the approximate smallest drop the test detects with 80% power, from the observed share of discordant cases (floored at 10%). It changes no decision; it keeps "not significant" from being read as "no change".
+
 **Cost is computed at run time and stored.** Adapters report what they can observe (calls, tokens). `run_eval` measures latency for model calls and prices tokens from `evalgate.toml`. Storing the dollar figure on each row means two runs made under different prices are still compared on what they cost when they ran. A model with no price stops the run, because a cost reported as zero is worse than no report.
 
 **Latency is recorded only for model calls.** Offline systems get 0 so their results stay byte-for-byte reproducible, which the determinism and replay tests rely on.
 
 **Timeouts are per call, with abandoned threads.** Each call gets its full budget from its own start. A hung call is left running in a daemon thread and its answer discarded; the alternative, a pool that waits, lets one hung call time out every case queued behind it (a test covers this).
 
-**Verification has two halves.** Regrading catches an edited file; re-running a seeded sample catches a file the current code no longer produces. Neither catches both. The manifest's golden-set hash catches a result measured on a different set of cases.
+**Verification has two halves.** Regrading catches an edited file; re-running a seeded sample catches a file the current code no longer produces. Neither catches both. The manifest's golden-set hash catches a result measured on a different set of cases, in `verify` against the current file and in `gate` between the two runs. The manifest also records the git commit and the model ids that answered, so a result can be traced to the code and model snapshot that produced it.
 
 **Hybrid grading short-circuits.** Code checks run first, and a draft that fails one is never sent to the judge. That saves judge calls, makes those verdicts deterministic, and records which criterion failed. `hybrid.py` imports the `Judge` port type; it is the one domain module that does.
 

@@ -37,24 +37,88 @@ def test_a_few_crashes_warn_and_still_count_as_failures() -> None:
     assert any("crashed" in w for w in decision.warnings)
 
 
-def test_flaky_cases_above_the_limit_block() -> None:
-    first = make_run([True] * 10)
-    second = [replace(r, run_index=1, intent_ok=i >= 3) for i, r in enumerate(first)]
-    third = [replace(r, run_index=2) for r in first]
-    decision = decide(first + second + third, None, POLICY)
-    assert not decision.passed
-    assert "3 of 10 cases (30.0%) changed verdict" in decision.reasons[0]
+def _runs(*passes_by_run: list[bool]) -> list[CaseResult]:
+    """Repeated runs over the same cases: one list of verdicts per run."""
+    out: list[CaseResult] = []
+    for index, passes in enumerate(passes_by_run):
+        out += [replace(r, run_index=index) for r in make_run(passes)]
+    return out
+
+
+def _flaky_run(n: int, flaky: set[int], runs: int = 3) -> list[CaseResult]:
+    """``n`` cases that pass every run, except ``flaky`` cases, which fail run 1 only."""
+    return _runs(*([i not in flaky or r != 1 for i in range(n)] for r in range(runs)))
+
+
+def test_flaky_share_without_a_baseline_only_warns() -> None:
+    decision = decide(_flaky_run(10, {0, 1, 2}), None, POLICY)
+    assert decision.passed
+    assert any(
+        "3 of 10 cases (30.0%) changed verdict across 3 runs, above the reference 10.0%" in w
+        for w in decision.warnings
+    )
     # Majority vote: every case passed in 2 of 3 runs.
     assert decision.candidate.successes == 10
 
 
-def test_a_little_flakiness_warns() -> None:
-    first = make_run([True] * 20)
-    second = [replace(r, run_index=1, intent_ok=i != 0) for i, r in enumerate(first)]
-    third = [replace(r, run_index=2) for r in first]
-    decision = decide(first + second + third, None, POLICY)
+def test_a_little_flakiness_without_a_baseline_warns() -> None:
+    decision = decide(_flaky_run(20, {0}), None, POLICY)
     assert decision.passed
-    assert any("1 flaky cases" in w for w in decision.warnings)
+    assert any("1 of 20 cases (5.0%) changed verdict" in w for w in decision.warnings)
+
+
+def test_a_rise_in_flakiness_over_the_baseline_blocks() -> None:
+    # 6:0 is the smallest one-sided split with exact McNemar p < 0.05 (p = 0.031).
+    decision = decide(_flaky_run(10, set(range(6))), _flaky_run(10, set()), POLICY)
+    assert not decision.passed
+    assert "flaky share rose 60.0 points" in decision.reasons[0]
+    assert "6 newly flaky, 0 newly stable" in decision.reasons[0]
+    assert "significant at alpha=0.05" in decision.reasons[0]
+    assert decision.flaky_comparison is not None
+    assert decision.flaky_comparison.newly_flaky == tuple(f"c{i:03d}" for i in range(6))
+
+
+def test_an_insignificant_rise_in_flakiness_warns() -> None:
+    # 5:0 gives p = 0.0625: a 50-point rise on 10 cases, and still not evidence.
+    decision = decide(_flaky_run(10, set(range(5))), _flaky_run(10, set()), POLICY)
+    assert decision.passed
+    assert any(
+        "flaky share rose 50.0 points" in w and "not significant" in w for w in decision.warnings
+    )
+
+
+def test_an_equally_flaky_system_is_not_blocked() -> None:
+    # 30% of cases are flaky in both runs (different cases). The old absolute 10% limit
+    # blocked this; the paired rule sees no change.
+    decision = decide(_flaky_run(10, {3, 4, 5}), _flaky_run(10, {0, 1, 2}), POLICY)
+    assert decision.passed
+    assert decision.flaky_comparison is not None
+    assert decision.flaky_comparison.rise == 0.0
+    assert any("above the reference 10.0%" in w for w in decision.warnings)
+
+
+def test_runs_with_different_repeat_counts_are_a_gate_error() -> None:
+    with pytest.raises(GateError, match="same --repeats"):
+        decide(_flaky_run(10, set(), runs=3), make_run([True] * 10), POLICY)
+
+
+def test_sensitivity_uses_the_discordance_floor() -> None:
+    run = make_run([True] * 60)
+    decision = decide(run, run, POLICY)
+    s = decision.sensitivity
+    assert s is not None
+    assert (s.n, s.observed_discordance, s.discordance) == (60, 0.0, 0.10)
+    # (1.959964 + 0.841621) * sqrt(0.10 / 60)
+    assert s.drop == pytest.approx(0.114374, abs=1e-6)
+
+
+def test_sensitivity_uses_the_observed_discordance_above_the_floor() -> None:
+    baseline = make_run([True] * 30 + [False] * 30)
+    candidate = make_run([False] * 30 + [True] * 30)
+    s = decide(candidate, baseline, POLICY).sensitivity
+    assert s is not None
+    assert s.discordance == 1.0
+    assert s.drop == pytest.approx(2.801585 * (1 / 60) ** 0.5, abs=1e-6)
 
 
 def test_cost_rise_without_a_quality_rise_blocks() -> None:

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from evalgate.app import CalibrationReport, VerifyReport
 from evalgate.domain.bias import SelfPreferenceCheck
 from evalgate.domain.cost import CostSummary, summarize_cost
-from evalgate.domain.gate import GateDecision, format_p, pass_rate
+from evalgate.domain.gate import GateDecision, Sensitivity, format_p, pass_rate
 from evalgate.domain.hybrid import HybridReport
 from evalgate.domain.models import INTENTS, CaseResult
 from evalgate.domain.repeats import RepeatSummary, majority_vote, summarize_repeats
@@ -91,6 +91,7 @@ def repeat_lines(repeats: RepeatSummary) -> list[str]:
         f"spread {repeats.spread * 100:.1f} points). Flaky cases (verdict changed between "
         f"runs): {len(repeats.flaky)} ({repeats.flaky_share:.1%}).",
     ]
+    lines += ["", pass_hat_line(repeats)]
     if repeats.flaky:
         lines += ["", "Flaky: " + ", ".join(repeats.flaky)]
     lines += [
@@ -99,6 +100,32 @@ def repeat_lines(repeats: RepeatSummary) -> list[str]:
         "of the runs.",
     ]
     return lines
+
+
+def pass_hat_line(repeats: RepeatSummary) -> str:
+    """pass^1 .. pass^k: how consistently cases pass, not just how often."""
+    values = ", ".join(f"pass^{k} {repeats.pass_hat(k):.1%}" for k in range(1, repeats.runs + 1))
+    return (
+        f"Consistency (pass^k, the estimated chance a case passes k runs in a row): {values}. "
+        f"pass^1 is the mean pass rate; pass^{repeats.runs} is the share of cases that "
+        "passed every run."
+    )
+
+
+def sensitivity_line(s: Sensitivity) -> str:
+    """How large a real drop the paired test would catch most of the time."""
+    if s.observed_discordance < s.discordance:
+        share = (
+            f"assuming {s.discordance:.0%} of them differ between the runs "
+            f"({s.observed_discordance:.1%} did here; {s.discordance:.0%} is the planning floor)"
+        )
+    else:
+        share = f"{s.discordance:.1%} of them differing between the runs"
+    return (
+        f"Sensitivity: with {s.n} cases, {share}, the paired test catches a real drop of "
+        f"about {s.drop * 100:.1f} points or more {s.power:.0%} of the time at "
+        f"alpha={s.alpha:g} (normal approximation). A smaller real drop can pass as noise."
+    )
 
 
 def run_summary(system_name: str, results: Sequence[CaseResult]) -> str:
@@ -173,6 +200,8 @@ def gate_report(decision: GateDecision) -> str:
             f"Change in pass rate: {comparison.delta * 100:+.1f} points. "
             f"Exact McNemar {format_p(comparison.p_value)}.",
         ]
+        if decision.sensitivity is not None:
+            lines += ["", sensitivity_line(decision.sensitivity)]
         if comparison.broken:
             lines += ["", "Newly failing: " + ", ".join(comparison.broken)]
         if comparison.fixed:
@@ -198,8 +227,20 @@ def gate_report(decision: GateDecision) -> str:
             lines += [
                 "",
                 f"{label} repeats: {repeats.runs} runs, pass rate mean {repeats.mean:.1%} "
-                f"(spread {repeats.spread * 100:.1f} points), {len(repeats.flaky)} flaky cases.",
+                f"(spread {repeats.spread * 100:.1f} points), {len(repeats.flaky)} flaky cases, "
+                f"passed every run (pass^{repeats.runs}) {repeats.pass_hat(repeats.runs):.1%}.",
             ]
+    flaky = decision.flaky_comparison
+    if flaky is not None:
+        lines += [
+            "",
+            f"Flakiness compared case by case at the same {flaky.runs} runs: "
+            f"{len(flaky.newly_flaky)} newly flaky, {len(flaky.newly_stable)} newly stable. "
+            f"Change in flaky share: {flaky.rise * 100:+.1f} points. "
+            f"Exact McNemar {format_p(flaky.p_value)}.",
+        ]
+        if flaky.newly_flaky:
+            lines += ["", "Newly flaky: " + ", ".join(flaky.newly_flaky)]
     return "\n".join(lines) + "\n"
 
 
@@ -207,12 +248,16 @@ def _gate_cost_lines(decision: GateDecision) -> list[str]:
     cand, base = decision.candidate_cost, decision.baseline_cost
     if cand is None or not (cand.has_model_calls or (base and base.has_model_calls)):
         return []
-    lines = ["", "| Run | Calls | Tokens per case | Cost per case | Total cost | p95 latency |"]
-    lines.append("|---|---:|---:|---:|---:|---:|")
+    lines = [
+        "",
+        "| Run | Model | Calls | Tokens per case | Cost per case | Total cost | p95 latency |",
+    ]
+    lines.append("|---|---|---:|---:|---:|---:|---:|")
     for label, cost in (("Baseline", base), ("Candidate", cand)):
         if cost is not None:
+            models = ", ".join(f"`{m}`" for m in cost.models) or "none"
             lines.append(
-                f"| {label} | {cost.calls} | {cost.tokens_per_case:,.0f} "
+                f"| {label} | {models} | {cost.calls} | {cost.tokens_per_case:,.0f} "
                 f"| ${cost.cost_per_case:.5f} | ${cost.cost_usd:.4f} "
                 f"| {cost.p95_latency_ms:,.0f} ms |"
             )

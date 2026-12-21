@@ -11,8 +11,13 @@ max_drop = 0.05
 alpha = 0.05
 # Share of case runs that may crash or time out before the gate blocks on its own.
 max_crash_rate = 0.05
-# With --repeats >= 2: share of cases allowed to change verdict between runs.
+# With --repeats >= 2: share of cases that changed verdict between runs above which the
+# report adds a note. It never blocks on its own, because it grows with the number of
+# runs even for an unchanged system.
 max_flaky_share = 0.10
+# Flakiness blocks only as a rise over a baseline run the same number of times (the gate
+# requires equal --repeats): more cases newly flaky than newly stable, with the paired
+# exact McNemar test below alpha.
 # Largest relative rise in mean cost per case (0.25 = 25%) allowed without a
 # significant rise in pass rate to pay for it.
 max_cost_increase = 0.25

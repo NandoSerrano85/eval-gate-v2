@@ -1,10 +1,15 @@
 """Run manifests: record what produced a results file, so it can be checked later.
 
 A manifest sits next to a results file (``run.jsonl`` -> ``run.manifest.json``) and
-holds SHA-256 hashes of the golden set and the system configuration, the system name,
-the number of repeats, and the package version. ``evalgate verify`` refuses a results
-file whose golden-set hash no longer matches: a score measured on a different set of
-cases is not the score of this set.
+holds SHA-256 hashes of the golden set and the system configuration (the rules file or
+the prompt), the system name, the number of repeats, the package version, the git commit
+of the working tree and whether it had uncommitted changes, and the model ids that
+actually answered. ``evalgate verify`` refuses a results file whose golden-set hash no
+longer matches, and ``evalgate gate`` refuses to compare two runs measured on different
+golden sets: a score measured on a different set of cases is not the score of this set.
+
+Model ids are the ones the provider reported, so a moving alias that resolved to a new
+snapshot shows up as a changed id even when the configuration did not change.
 
 Timestamps are left out on purpose so that two runs of a deterministic system produce
 byte-identical manifests.
@@ -14,6 +19,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -36,6 +43,38 @@ class Manifest:
     config_sha256: str | None
     repeats: int
     cases: int
+    # Added in manifest v3; absent from older manifests, which still load.
+    git_commit: str | None = None
+    git_dirty: bool | None = None
+    models: tuple[str, ...] = ()
+
+
+def git_state(directory: Path) -> tuple[str | None, bool | None]:
+    """Commit and uncommitted-changes flag of the repository holding ``directory``.
+
+    Untracked files are ignored (results files usually are). Returns ``(None, None)``
+    outside a git repository or when git is not installed.
+    """
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    return commit or None, bool(status.strip())
 
 
 def sha256_file(path: Path) -> str:
@@ -51,8 +90,22 @@ def manifest_path(results_path: Path) -> Path:
     return results_path.with_name(results_path.stem + ".manifest.json")
 
 
-def build(*, system: str, golden: Path, config: Path | None, repeats: int, cases: int) -> Manifest:
-    """Hash the inputs of a run."""
+def build(
+    *,
+    system: str,
+    golden: Path,
+    config: Path | None,
+    repeats: int,
+    cases: int,
+    models: Sequence[str] = (),
+    repo: Path | None = None,
+) -> Manifest:
+    """Hash the inputs of a run and record the commit it ran at.
+
+    ``repo`` is the directory whose git commit is recorded (default: the current
+    directory). ``models`` are the model ids that answered during the run.
+    """
+    commit, dirty = git_state(repo if repo is not None else Path.cwd())
     return Manifest(
         evalgate_version=__version__,
         system=system,
@@ -62,6 +115,9 @@ def build(*, system: str, golden: Path, config: Path | None, repeats: int, cases
         config_sha256=sha256_file(config) if config else None,
         repeats=repeats,
         cases=cases,
+        git_commit=commit,
+        git_dirty=dirty,
+        models=tuple(sorted(set(models))),
     )
 
 
@@ -79,11 +135,27 @@ def load(path: Path) -> Manifest:
     """
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("models"), list):
+            raw["models"] = tuple(raw["models"])
         return Manifest(**raw)
     except OSError as exc:
         raise ManifestError(f"{path}: cannot read manifest ({exc.strerror})") from exc
     except (json.JSONDecodeError, TypeError) as exc:
         raise ManifestError(f"{path}: not a valid manifest ({exc})") from exc
+
+
+def check_same_golden(baseline: Manifest, candidate: Manifest) -> None:
+    """Raise if two runs were measured on different golden sets.
+
+    Raises:
+        ManifestError: on a hash mismatch.
+    """
+    if baseline.golden_sha256 != candidate.golden_sha256:
+        raise ManifestError(
+            "the baseline and candidate were run on different golden sets "
+            f"(baseline {baseline.golden_sha256[:12]}, candidate "
+            f"{candidate.golden_sha256[:12]}); re-run both on the same set"
+        )
 
 
 def check_golden(manifest: Manifest, golden: Path) -> None:

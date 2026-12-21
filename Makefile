@@ -39,10 +39,12 @@ demo-cost: setup
 	@$(BIN)/evalgate gate --baseline results/small_model.jsonl --candidate results/large_model.jsonl --report results/gate-cost.md; \
 	code=$$?; echo "gate exit code: $$code (1 expected)"; test $$code -eq 1
 
-## The same rules with SIMULATED noise and crashes, run 5 times. Succeeds only if blocked.
-demo-flaky: eval
+## The same rules with SIMULATED noise and crashes, run 5 times, against the noise-free
+## rules also run 5 times (the gate compares runs of equal repeats). Succeeds only if blocked.
+demo-flaky: setup
+	$(BIN)/evalgate run --repeats 5 --out results/baseline-5.jsonl >/dev/null
 	$(BIN)/evalgate run $(SIM) --out results/flaky.jsonl --summary results/flaky.md >/dev/null
-	@$(BIN)/evalgate gate --baseline results/baseline.jsonl --candidate results/flaky.jsonl --report results/gate-flaky.md; \
+	@$(BIN)/evalgate gate --baseline results/baseline-5.jsonl --candidate results/flaky.jsonl --report results/gate-flaky.md; \
 	code=$$?; echo "gate exit code: $$code (1 expected)"; test $$code -eq 1
 
 ## Verify the baseline results file reproduces (regrade + re-run a sample).

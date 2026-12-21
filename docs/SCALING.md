@@ -72,7 +72,7 @@ What to do:
 
 ## Stage 4: non-deterministic systems
 
-**Status in v2:** the basics are built. `--repeats k` stores every trial; reports show each run's pass rate, the spread and the flaky cases; the gate uses a per-case majority vote and blocks on the flaky-case share. What remains from the list below is the paired test on per-case mean pass rates and reporting the pass-on-every-trial share.
+**Status in v2:** the basics are built. `--repeats k` stores every trial; reports show each run's pass rate, the spread, the flaky cases and pass^k (including the share of cases that pass on every trial); the gate uses a per-case majority vote, requires equal k on both runs, and blocks when flakiness rises significantly against the baseline. What remains from the list below is the paired test on per-case mean pass rates.
 
 **Trigger:** two identical runs disagree on any case.
 

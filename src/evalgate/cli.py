@@ -30,7 +30,7 @@ from evalgate.adapters.simulated import FaultInjectingSystem
 from evalgate.adapters.standin_judge import StandInJudge
 from evalgate.app import CalibrationError, run_calibration, run_eval, run_verify
 from evalgate.domain.bias import self_preference
-from evalgate.domain.cost import Price, PricingError, summarize_cost
+from evalgate.domain.cost import Price, PricingError, models_used, summarize_cost
 from evalgate.domain.gate import GateError, GatePolicy, decide, pass_rate
 from evalgate.domain.hybrid import grade_hybrid
 from evalgate.domain.repeats import RepeatError, majority_vote, summarize_repeats
@@ -111,6 +111,22 @@ def _system_model(args: argparse.Namespace) -> str | None:
     return _model(args) if args.system == "anthropic" else None
 
 
+def _judge_provenance(args: argparse.Namespace) -> str:
+    """For a model judge, the hashes of the prompts it was given; empty offline.
+
+    A judge's agreement with humans holds only for the prompt and model it was measured
+    with, so a report states both.
+    """
+    if args.judge != "anthropic":
+        return ""
+    prompts = Path(args.prompts_dir)
+    hashes = ", ".join(
+        f"`{name}` {manifest.sha256_file(prompts / name)[:12]}"
+        for name in ("judge_grade.md", "judge_compare.md")
+    )
+    return f"\nJudge model: `{_model(args)}`. Judge prompt SHA-256 (first 12): {hashes}.\n"
+
+
 def _build_judge(args: argparse.Namespace) -> Judge:
     if args.judge == "heuristic":
         return HeuristicJudge()
@@ -178,6 +194,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             config=_config_path(args),
             repeats=args.repeats,
             cases=len(cases),
+            models=models_used(results),
         ),
     )
     summary = reporting.run_summary(system.name, results)
@@ -187,8 +204,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _check_same_golden(candidate: Path, baseline: Path) -> None:
+    """Refuse two runs whose manifests show different golden sets.
+
+    Case ids alone can match while the texts or labels behind them changed. Runs without
+    a manifest (older results files) are compared by case id only.
+    """
+    cand_file, base_file = manifest.manifest_path(candidate), manifest.manifest_path(baseline)
+    if cand_file.exists() and base_file.exists():
+        manifest.check_same_golden(manifest.load(base_file), manifest.load(cand_file))
+
+
 def _cmd_gate(args: argparse.Namespace) -> int:
     policy = load_policy(Path(args.policy))
+    if args.baseline:
+        _check_same_golden(Path(args.candidate), Path(args.baseline))
     candidate = load_results(Path(args.candidate))
     baseline = load_results(Path(args.baseline)) if args.baseline else None
     decision = decide(candidate, baseline, policy)
@@ -244,7 +274,7 @@ def _cmd_grade_replies(args: argparse.Namespace) -> int:
         )
     judge = _build_judge(args)
     report = grade_hybrid(HeuristicJudge().criteria, judge, load_calibration(Path(args.set)))
-    text = reporting.hybrid_report(report, check)
+    text = reporting.hybrid_report(report, check) + _judge_provenance(args)
     if args.report:
         _write_text(Path(args.report), text)
     print(text, end="")
@@ -257,7 +287,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         load_calibration(Path(args.set)),
         probe_verbosity=not args.no_verbosity_probe,
     )
-    text = reporting.calibration_report(report)
+    text = reporting.calibration_report(report) + _judge_provenance(args)
     if args.report:
         _write_text(Path(args.report), text)
     print(text, end="")

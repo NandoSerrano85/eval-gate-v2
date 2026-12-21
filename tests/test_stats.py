@@ -6,7 +6,13 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from evalgate.domain.stats import cohen_kappa, mcnemar_exact, proportion, wilson_interval
+from evalgate.domain.stats import (
+    cohen_kappa,
+    mcnemar_exact,
+    min_detectable_drop,
+    proportion,
+    wilson_interval,
+)
 
 counts = st.integers(min_value=1, max_value=2000).flatmap(
     lambda n: st.tuples(st.integers(min_value=0, max_value=n), st.just(n))
@@ -133,3 +139,38 @@ def test_kappa_is_bounded_and_symmetric(pairs: list[tuple[bool, bool]]) -> None:
     kappa = cohen_kappa(first, second)
     assert -1.0 - 1e-9 <= kappa <= 1.0 + 1e-9
     assert math.isclose(kappa, cohen_kappa(second, first), abs_tol=1e-12)
+
+
+def test_min_detectable_drop_hand_computed() -> None:
+    # (z_0.975 + z_0.80) * sqrt(0.10 / 60) = 2.801585 * 0.040825
+    assert min_detectable_drop(60, 0.10, 0.05) == pytest.approx(0.114374, abs=1e-6)
+    # Four times the cases halves the detectable drop.
+    assert min_detectable_drop(240, 0.10, 0.05) == pytest.approx(0.114374 / 2, abs=1e-6)
+
+
+@given(
+    st.integers(min_value=10, max_value=5000),
+    st.floats(min_value=0.01, max_value=1.0),
+    st.floats(min_value=0.05, max_value=0.5),
+)
+def test_min_detectable_drop_inverts_connors_sample_size(n: int, psi: float, drop: float) -> None:
+    # Connor's leading-order sample size for drop d is n = z^2 * psi / d^2; plugging the
+    # detectable drop back in must give n again.
+    d = min_detectable_drop(n, psi, 0.05)
+    z = 1.959963984540054 + 0.8416212335729143
+    assert z * z * psi / (d * d) == pytest.approx(n, rel=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("n", "psi", "alpha", "power"),
+    [
+        (0, 0.1, 0.05, 0.8),
+        (60, 0.0, 0.05, 0.8),
+        (60, 1.5, 0.05, 0.8),
+        (60, 0.1, 1.0, 0.8),
+        (60, 0.1, 0.05, 0.0),
+    ],
+)
+def test_min_detectable_drop_validates(n: int, psi: float, alpha: float, power: float) -> None:
+    with pytest.raises(ValueError, match="must be"):
+        min_detectable_drop(n, psi, alpha, power)

@@ -28,6 +28,10 @@ def test_run_writes_a_manifest(in_repo: Path, tmp_path: Path) -> None:
     assert data["cases"] == 60
     assert data["system"] == "rules"
     assert len(data["golden_sha256"]) == 64
+    assert data["models"] == []  # the keyword rules call no model
+    if (in_repo / ".git").exists():
+        assert len(data["git_commit"]) == 40
+        assert isinstance(data["git_dirty"], bool)
 
 
 def test_simulated_repeats_report_spread_and_crashes(
@@ -55,9 +59,46 @@ def test_simulated_repeats_report_spread_and_crashes(
 
 
 def test_gate_blocks_flaky_simulated_candidate(in_repo: Path, tmp_path: Path) -> None:
-    base = _run(tmp_path, "base")
+    base = _run(tmp_path, "base", "--repeats", "3")
     cand = _run(tmp_path, "cand", "--repeats", "3", "--simulate-flip-rate", "0.2")
     assert main(["gate", "--baseline", str(base), "--candidate", str(cand)]) == EXIT_BLOCKED
+
+
+def test_gate_passes_an_unchanged_flaky_system_run_five_times(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Two seeds of the same simulated system: about a third to a half of the cases are
+    # flaky in each, far above the 10% reference that used to block on its own.
+    sim = ("--repeats", "5", "--simulate-flip-rate", "0.08", "--simulate-crash-rate", "0.02")
+    base = _run(tmp_path, "base", *sim, "--seed", "8")
+    cand = _run(tmp_path, "cand", *sim, "--seed", "9")
+    capsys.readouterr()
+    assert main(["gate", "--baseline", str(base), "--candidate", str(cand)]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "Flakiness compared case by case at the same 5 runs" in out
+    assert "above the reference 10.0%" in out
+
+
+def test_gate_refuses_runs_with_different_repeat_counts(in_repo: Path, tmp_path: Path) -> None:
+    base = _run(tmp_path, "base")
+    cand = _run(tmp_path, "cand", "--repeats", "3")
+    assert main(["gate", "--baseline", str(base), "--candidate", str(cand)]) == EXIT_ERROR
+
+
+def test_gate_refuses_runs_over_different_golden_sets(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Same case ids, one email edited: only the manifests can tell the runs apart.
+    lines = (in_repo / "data/golden.jsonl").read_text().splitlines()
+    row = json.loads(lines[0])
+    row["text"] += " Thanks."
+    edited = tmp_path / "golden.jsonl"
+    edited.write_text("\n".join([json.dumps(row), *lines[1:]]) + "\n")
+    base = _run(tmp_path, "base")
+    cand = _run(tmp_path, "cand", "--golden", str(edited))
+    capsys.readouterr()
+    assert main(["gate", "--baseline", str(base), "--candidate", str(cand)]) == EXIT_ERROR
+    assert "different golden sets" in capsys.readouterr().err
 
 
 def test_cost_demo_blocks(
@@ -83,7 +124,8 @@ def test_cost_demo_blocks(
     assert main(["gate", "--baseline", str(small), "--candidate", str(large)]) == EXIT_BLOCKED
     out = capsys.readouterr().out
     assert "mean cost per case rose 400%" in out
-    assert "| Candidate | 60 |" in out
+    assert "| Candidate | `demo-large` | 60 |" in out
+    assert json.loads((tmp_path / "large.manifest.json").read_text())["models"] == ["demo-large"]
 
 
 def test_summarize_reprints_a_results_file(
@@ -262,3 +304,15 @@ def test_all_six_charts_render(
         "repeat-spread.png",
         "score-vs-cost.png",
     ]
+
+
+def test_judge_provenance_names_the_prompts_for_a_model_judge(in_repo: Path) -> None:
+    from argparse import Namespace
+
+    from evalgate.cli import _judge_provenance
+
+    assert _judge_provenance(Namespace(judge="standin")) == ""
+    text = _judge_provenance(Namespace(judge="anthropic", prompts_dir="prompts", model="m-1"))
+    assert "Judge model: `m-1`" in text
+    assert "`judge_grade.md`" in text
+    assert "`judge_compare.md`" in text

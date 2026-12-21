@@ -8,12 +8,19 @@ from dataclasses import dataclass
 from evalgate.domain.cost import CostSummary, relative_change, summarize_cost
 from evalgate.domain.models import CaseResult
 from evalgate.domain.repeats import RepeatError, RepeatSummary, majority_vote, summarize_repeats
-from evalgate.domain.stats import Proportion, mcnemar_exact, proportion
+from evalgate.domain.stats import Proportion, mcnemar_exact, min_detectable_drop, proportion
 from evalgate.domain.taxonomy import FailureBreakdown, breakdown, primary_category
 
 
 class GateError(ValueError):
-    """Raised when two runs cannot be compared (different case ids, empty run)."""
+    """Raised when two runs cannot be compared (different cases or repeat counts, empty run)."""
+
+
+# Floor on the share of discordant cases used for the sensitivity figure. Two runs of a
+# deterministic system can agree on every case, which would make any drop look
+# "detectable"; the floor keeps the figure a statement about a realistic change.
+DISCORDANCE_FLOOR = 0.10
+SENSITIVITY_POWER = 0.80
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,8 +34,10 @@ class GatePolicy:
     # their own: a system that falls over 10% of the time is not shippable even when
     # the cases it does answer are right.
     max_crash_rate: float = 0.05
-    # Share of cases whose verdict differed between repeated runs. Only meaningful
-    # with --repeats >= 2; a single run has no flakiness to measure.
+    # Share of cases whose verdict differed between repeated runs, above which the
+    # report adds a note. It never blocks on its own: for an unchanged system the share
+    # grows with the number of runs (a case passing with probability p looks flaky with
+    # probability 1 - p^k - (1 - p)^k), so a fixed limit would block more as k rises.
     max_flaky_share: float = 0.10
     # Largest allowed relative rise in mean cost per case (0.25 = 25%). A larger rise
     # blocks unless the pass rate also rose with paired significance.
@@ -76,6 +85,73 @@ class PairedComparison:
 
 
 @dataclass(frozen=True, slots=True)
+class FlakyComparison:
+    """Case-by-case comparison of flakiness between two runs with the same repeat count.
+
+    A case is flaky in a run set when its verdict was not the same in every repeat.
+    ``newly_flaky`` were stable in the baseline and flaky in the candidate;
+    ``newly_stable`` the reverse. Comparing the two runs case by case at the same k is
+    what makes the rule independent of k: both sides get the same chances to flip.
+    """
+
+    cases: int
+    runs: int
+    newly_flaky: tuple[str, ...]
+    newly_stable: tuple[str, ...]
+    p_value: float
+
+    @property
+    def rise(self) -> float:
+        """Candidate flaky share minus baseline flaky share."""
+        return (len(self.newly_flaky) - len(self.newly_stable)) / self.cases if self.cases else 0.0
+
+
+def compare_flaky(baseline: RepeatSummary, candidate: RepeatSummary) -> FlakyComparison:
+    """Pair two repeat summaries by case and count where flakiness changed."""
+    base, cand = set(baseline.flaky), set(candidate.flaky)
+    newly_flaky = tuple(sorted(cand - base))
+    newly_stable = tuple(sorted(base - cand))
+    return FlakyComparison(
+        cases=candidate.cases,
+        runs=candidate.runs,
+        newly_flaky=newly_flaky,
+        newly_stable=newly_stable,
+        p_value=mcnemar_exact(len(newly_flaky), len(newly_stable)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Sensitivity:
+    """How large a real drop would have to be for the paired test to catch it.
+
+    ``drop`` is the approximate smallest drop detected with probability ``power`` at
+    ``alpha``, given ``n`` cases and a share ``discordance`` of cases that differ
+    between the runs (the observed share, raised to ``DISCORDANCE_FLOOR`` if lower).
+    """
+
+    n: int
+    observed_discordance: float
+    discordance: float
+    alpha: float
+    power: float
+    drop: float
+
+
+def sensitivity(comparison: PairedComparison, alpha: float) -> Sensitivity:
+    """The detectable-drop figure for a paired comparison."""
+    observed = (len(comparison.broken) + len(comparison.fixed)) / comparison.n
+    used = max(observed, DISCORDANCE_FLOOR)
+    return Sensitivity(
+        n=comparison.n,
+        observed_discordance=observed,
+        discordance=used,
+        alpha=alpha,
+        power=SENSITIVITY_POWER,
+        drop=min_detectable_drop(comparison.n, used, alpha, SENSITIVITY_POWER),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class GateDecision:
     """The gate's verdict. ``reasons`` explain a block; ``warnings`` never block."""
 
@@ -92,6 +168,8 @@ class GateDecision:
     candidate_failures: FailureBreakdown | None = None
     baseline_failures: FailureBreakdown | None = None
     broken_by_category: dict[str, tuple[str, ...]] | None = None
+    flaky_comparison: FlakyComparison | None = None
+    sensitivity: Sensitivity | None = None
 
 
 def format_p(p_value: float) -> str:
@@ -169,16 +247,25 @@ def decide(
     3. the candidate dropped by any amount and the paired exact McNemar test gives
        ``p < alpha``;
     4. more than ``max_crash_rate`` of the candidate's case runs crashed or timed out;
-    5. with repeats, more than ``max_flaky_share`` of cases changed verdict between runs;
+    5. with repeats, more cases became flaky than became stable compared with a baseline
+       run the same number of times, with paired exact McNemar ``p < alpha``;
     6. mean cost per case rose more than ``max_cost_increase`` over the baseline and the
        pass rate did not rise with paired significance to pay for it;
     7. mean cost per case is above ``max_cost_per_case`` (when that is set).
 
     A drop that trips neither 2 nor 3 is reported as a warning: on a small golden set
     it cannot be told apart from noise, and the report says so instead of hiding it.
+    A flaky share above ``max_flaky_share`` is a warning too, never a block, because it
+    grows with the number of runs for an unchanged system. Rule 5 has no fixed-size
+    limit beside the test, unlike rule 2: flakiness exists only in a stochastic system,
+    so its observed change is always partly noise. In simulation at 60 cases, a limit of
+    5 or 10 points falsely blocked an unchanged noisy system 15-27% and 3-12% of the time;
+    the paired test alone, 1-2%.
 
     Raises:
-        GateError: if the candidate run is empty or the runs cannot be paired.
+        GateError: if the candidate run is empty, the runs cannot be paired, or the two
+            runs have different numbers of repeats (a majority of 5 and a single draw
+            are not the same measurement).
     """
     if not candidate:
         raise GateError("candidate run is empty")
@@ -189,6 +276,11 @@ def decide(
         base_voted = majority_vote(baseline) if baseline else None
     except RepeatError as exc:
         raise GateError(str(exc)) from exc
+    if base_repeats is not None and base_repeats.runs != cand_repeats.runs:
+        raise GateError(
+            f"the baseline has {base_repeats.runs} run(s) per case and the candidate "
+            f"{cand_repeats.runs}; run both with the same --repeats so they are comparable"
+        )
 
     cand = pass_rate(cand_voted)
     cand_cost = summarize_cost(candidate)
@@ -212,17 +304,33 @@ def decide(
         else:
             warnings.append(described)
 
+    flaky: FlakyComparison | None = None
     if cand_repeats.runs > 1:
-        if cand_repeats.flaky_share > policy.max_flaky_share:
-            reasons.append(
-                f"{len(cand_repeats.flaky)} of {cand_repeats.cases} cases "
-                f"({cand_repeats.flaky_share:.1%}) changed verdict across "
-                f"{cand_repeats.runs} runs, above the allowed {policy.max_flaky_share:.1%}"
+        described = (
+            f"{len(cand_repeats.flaky)} of {cand_repeats.cases} cases "
+            f"({cand_repeats.flaky_share:.1%}) changed verdict across {cand_repeats.runs} runs"
+        )
+        if base_repeats is not None:
+            flaky = compare_flaky(base_repeats, cand_repeats)
+            rise_text = (
+                f"the flaky share rose {flaky.rise * 100:.1f} points over the baseline "
+                f"at the same {flaky.runs} runs ({len(flaky.newly_flaky)} newly flaky, "
+                f"{len(flaky.newly_stable)} newly stable; exact McNemar "
+                f"{format_p(flaky.p_value)})"
             )
-        elif cand_repeats.flaky:
+            if flaky.rise > 0 and flaky.p_value < policy.alpha:
+                reasons.append(f"{rise_text}, significant at alpha={policy.alpha}")
+            elif flaky.rise > 0:
+                warnings.append(f"{rise_text}: not significant")
+        if cand_repeats.flaky_share > policy.max_flaky_share:
             warnings.append(
-                f"{len(cand_repeats.flaky)} flaky cases across {cand_repeats.runs} runs "
-                f"(pass rate spread {cand_repeats.spread * 100:.1f} points)"
+                f"{described}, above the reference {policy.max_flaky_share:.1%}; this share "
+                "grows with the number of runs, so it blocks only as a rise over a baseline "
+                "run the same number of times"
+            )
+        elif cand_repeats.flaky and base_repeats is None:
+            warnings.append(
+                f"{described} (pass rate spread {cand_repeats.spread * 100:.1f} points)"
             )
 
     if policy.max_cost_per_case and cand_cost.cost_per_case > policy.max_cost_per_case:
@@ -233,12 +341,14 @@ def decide(
 
     base: Proportion | None = None
     comparison: PairedComparison | None = None
+    sens: Sensitivity | None = None
     broken_by_category: dict[str, tuple[str, ...]] | None = None
     if base_voted is None:
         warnings.append("no baseline run: only the absolute checks were applied")
     else:
         base = pass_rate(base_voted)
         comparison = compare_paired(base_voted, cand_voted)
+        sens = sensitivity(comparison, policy.alpha)
         drop = -comparison.delta
         if drop > 0:
             described = (
@@ -301,4 +411,6 @@ def decide(
         candidate_failures=breakdown(cand_voted),
         baseline_failures=breakdown(base_voted) if base_voted is not None else None,
         broken_by_category=broken_by_category,
+        flaky_comparison=flaky,
+        sensitivity=sens,
     )

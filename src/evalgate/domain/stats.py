@@ -8,6 +8,7 @@ References (full citations in ``docs/METHODS.md``):
   DasGupta (2001).
 - Exact McNemar test for paired classifier comparison: McNemar (1947); Dietterich (1998).
 - Cohen's kappa for chance-corrected agreement: Cohen (1960).
+- Sample size and detectable difference for McNemar's test: Connor (1987).
 """
 
 from __future__ import annotations
@@ -89,6 +90,34 @@ def mcnemar_exact(b: int, c: int) -> float:
     k = min(b, c)
     tail = sum(math.comb(n, i) for i in range(k + 1)) / (1 << n)
     return min(1.0, 2.0 * tail)
+
+
+def min_detectable_drop(n: int, discordance: float, alpha: float, power: float = 0.80) -> float:
+    """Smallest pass-rate drop the paired test detects with the given power, approximately.
+
+    For a paired comparison of ``n`` cases where a share ``discordance`` of cases differ
+    between the two runs, the normal approximation to McNemar's test gives
+
+        drop ~= (z_{1 - alpha/2} + z_{power}) * sqrt(discordance / n)
+
+    (Connor 1987, dropping the second-order term). It answers "how large would a real
+    drop have to be for this gate to notice it most of the time", which a p-value
+    alone does not say. Approximate: it is a planning figure, not a test.
+
+    Raises:
+        ValueError: if ``n`` is below 1, ``discordance`` is outside ``(0, 1]``, or
+            ``alpha`` or ``power`` is outside ``(0, 1)``.
+    """
+    if n < 1:
+        raise ValueError(f"n must be >= 1, got {n}")
+    if not 0.0 < discordance <= 1.0:
+        raise ValueError(f"discordance must be in (0, 1], got {discordance}")
+    for name, value in (("alpha", alpha), ("power", power)):
+        if not 0.0 < value < 1.0:
+            raise ValueError(f"{name} must be in (0, 1), got {value}")
+    normal = NormalDist()
+    z = normal.inv_cdf(1.0 - alpha / 2.0) + normal.inv_cdf(power)
+    return z * math.sqrt(discordance / n)
 
 
 def cohen_kappa(first: Sequence[Hashable], second: Sequence[Hashable]) -> float:
