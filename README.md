@@ -21,6 +21,7 @@ The task under test is small on purpose: classify a customer email to an online 
   5. [Replayable results](#5-replayable-results)
   6. [Hybrid grading](#6-hybrid-grading)
   7. [Judge calibration and bias](#7-judge-calibration-and-bias)
+  8. [A judge calibrated for your use case](#8-a-judge-calibrated-for-your-use-case)
 - [How the gate decides](#how-the-gate-decides)
 - [File formats](#file-formats)
 - [Architecture](#architecture)
@@ -91,8 +92,9 @@ make demos           # four demos; each succeeds only if the gate does what it s
                      #   demo-verify   the baseline results file reproduces
 make grade-replies   # hybrid grading of the 54 reply drafts
 make calibrate       # judge vs human labels, position-swap check, judge probes
+make judge           # calibrate the configurable rubric judges (neither offline one is licensed)
 make aa-check        # how often the gate blocks a system that did not change
-make check           # ruff, mypy --strict, ~370 tests with branch coverage
+make check           # ruff, mypy --strict, ~420 tests with branch coverage
 make charts readme   # redraw the charts and regenerate every number in this file
 ```
 
@@ -119,6 +121,8 @@ evalgate summarize      print the summary of an existing results file
 evalgate verify         regrade a results file and re-run a seeded sample of it
 evalgate grade-replies  hybrid grading of reply drafts: code checks, then a judge
 evalgate calibrate      judge vs human labels, position-swap check, judge probes
+evalgate judge-calibrate  fit a rubric judge to your labels, cross-validate it, license it
+evalgate judge-grade    grade drafts with a calibrated rubric judge
 evalgate golden-diff    list golden cases removed, relabeled or edited against a base
 evalgate charts         render the README charts from results files
 ```
@@ -157,7 +161,15 @@ Exit codes for every command: **0** success, **1** the gate blocked the change o
 
 ### `calibrate`
 
-`--judge {heuristic,standin,anthropic}`, `--set PATH`, `--no-probes` (also spelled `--no-verbosity-probe`), `--cache PATH`, `--report PATH`.
+`--judge {heuristic,standin,rubric,anthropic}`, `--set PATH`, `--no-probes` (also spelled `--no-verbosity-probe`), `--cache PATH`, `--report PATH`. With `--judge rubric`, also `--spec` and `--calibration`.
+
+### `judge-calibrate`
+
+`--spec RUBRIC.toml` (required), `--set PATH` (labeled drafts), `--fit {threshold,threshold+weights}` (overrides the file), `--model-judge anthropic` and `--model ID` (only for rubrics with model criteria), `--out CALIBRATION.json`, `--report PATH`. Exits 1 when the judge is not licensed.
+
+### `judge-grade`
+
+`--spec`, `--calibration` (both required), `--set PATH`, `--allow-unlicensed`, `--model-judge`, `--model`, `--report PATH`. Refuses a calibration whose rubric file has changed.
 
 ### `golden-diff`
 
@@ -505,6 +517,91 @@ Why the self-preference check matters here specifically: in the PLE hackathon th
 
 The 54 drafts are 27 pairs, two drafts per email, so they are not 54 independent samples. The interval treats them as independent and is therefore narrower than it should be [3].
 
+### 8. A judge calibrated for your use case
+
+The judges above have a fixed rule. A **rubric judge** is defined per use case in a TOML file (`judges/*.toml`): a list of criteria, each a code check, a regular-expression pattern, or a yes/no question put to a model, each with a weight and optionally marked required. `judge-calibrate` then fits it to your labeled drafts:
+
+1. Every draft is scored once on every criterion (one model call per model criterion per draft).
+2. The pass threshold (optionally also the weights) is chosen to minimize the **cost of the judge's mistakes**, with costs you set. Here a false pass, sending a bad reply to a customer, costs 3 and a false fail costs 1.
+3. Quality is measured **held out**: 5 folds, with the two drafts written for the same email always in the same fold, so the judge is never scored on an email it was tuned on.
+4. The judge is **licensed** to block merges only if the held-out kappa, agreement and false-pass rate meet the bar written in the rubric file.
+5. The calibration is saved with the SHA-256 of the rubric file and the labeled set. Edit the rubric and the old calibration refuses to load.
+
+The full method, how to read the reports, and a step-by-step guide to building a judge for a new use case are in [docs/JUDGES.md](docs/JUDGES.md).
+
+The three code checks from v1, written as a rubric (`judges/print_shop_replies_code_only.toml`), are **not** licensed:
+
+<!-- BEGIN:judge-code-only -->
+## Judge `print-shop-replies-code-only`: NOT LICENSED
+
+- Not licensed because held-out kappa 0.41 is below the required 0.60.
+- Not licensed because held-out agreement 70.4% is below the required 80.0%.
+- Not licensed because held-out false-pass rate 59.3% is above the allowed 20.0%.
+
+Fitted: threshold 1.000; weights `order_number` 1, `no_premature_promise` 1, `next_step` 1. Fit mode `threshold`. Costs: false pass 3, false fail 1.
+
+| Evaluation | Agreement | n | 95% interval | Kappa | False passes | False fails | Unknown | Cost |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| Held out (5 folds, grouped) | 70.4% | 54 | 57.2% to 80.9% | 0.41 | 16 | 0 | 0 | 48 |
+| In sample (optimistic) | 70.4% | 54 | 57.2% to 80.9% | 0.41 | 16 | 0 | 0 | 48 |
+
+Licence requires, held out: kappa >= 0.60, agreement >= 80%, false-pass rate <= 20%. Held-out false-pass rate: 16 of 27 drafts a person failed (59.3%).
+<!-- END:judge-code-only -->
+
+The full offline rubric (`judges/print_shop_replies.toml`) adds a vagueness pattern, a topic check and a courtesy pattern. It is not licensed either:
+
+<!-- BEGIN:judge -->
+## Judge `print-shop-replies`: NOT LICENSED
+
+- Not licensed because held-out false-pass rate 37.0% is above the allowed 20.0%.
+
+Fitted: threshold 1.000; weights `order_number` 1, `no_premature_promise` 1, `next_step` 1, `not_vague` 1, `answers_question` 1, `courteous` 1. Fit mode `threshold`. Costs: false pass 3, false fail 1.
+
+| Evaluation | Agreement | n | 95% interval | Kappa | False passes | False fails | Unknown | Cost |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| Held out (5 folds, grouped) | 81.5% | 54 | 69.2% to 89.6% | 0.63 | 10 | 0 | 0 | 30 |
+| In sample (optimistic) | 81.5% | 54 | 69.2% to 89.6% | 0.63 | 10 | 0 | 0 | 30 |
+
+Licence requires, held out: kappa >= 0.60, agreement >= 80%, false-pass rate <= 20%. Held-out false-pass rate: 10 of 27 drafts a person failed (37.0%).
+
+Threshold chosen in each fold: 1.000, 1.000, 1.000, 1.000, 1.000. A threshold that moves between folds means the fit depends on which drafts it saw.
+
+Held-out disagreements: c05a, c14a, c16b, c17b, c18b, c19b, c22b, c25b, c26b, c27b
+
+Each criterion on its own (score of 0.5 or more counts as a pass):
+
+| Criterion | Agrees with human | Kappa | Drafts it fails | Of those, a person passed | Unscored |
+|---|---:|---:|---:|---:|---:|
+| `order_number` | 32 of 54 | 0.19 | 5 | 0 | 0 |
+| `no_premature_promise` | 31 of 54 | 0.15 | 4 | 0 | 0 |
+| `next_step` | 37 of 54 | 0.37 | 10 | 0 | 0 |
+| `not_vague` | 29 of 54 | 0.07 | 2 | 0 | 0 |
+| `answers_question` | 34 of 54 | 0.26 | 7 | 0 | 0 |
+| `courteous` | 28 of 54 | 0.04 | 1 | 0 | 0 |
+<!-- END:judge -->
+
+What the reports say:
+
+- **The open-ended criteria help, but not enough.** Held-out false passes fall from 16 of 27 to 10 of 27, still above the 20% limit. Pairs c16 to c27 were written to pass every code check and fail the rubric, and the patterns catch only c20b, c21b, c23b and c24b of them.
+- **24 of these labels are unreviewed.** The c16 to c27 drafts were written and labeled by an AI assistant (`"labeled_by": "ai-unreviewed"`), and the licence counts them. A person should check them; if those labels hold, this judge should not gate.
+- **Calibration rediscovered the rubric's own rule.** The fitted threshold is 1.0, so every criterion must pass, which is what `prompts/rubric.md` says in words. Nobody told the fit that.
+- **Held-out equals in-sample here**, because the threshold was the same in every fold. That is the stable case.
+- **Each criterion catches a different slice, and none fails a draft a person passed** (the last-but-one column is all zeros). A criterion with a non-zero count there is wrong or too strict, and no threshold can fix it.
+- **The misses need a model.** c05a quotes the customer's zip code as an order number; c14a offers a reprint to a customer who asked for a credit; the c16 to c27 misses ignore a deadline, blame the customer or promise in words no pattern lists. `judges/print_shop_replies_llm.toml` puts those criteria to a model; run it with `--model-judge anthropic`. It has not been run against the live API.
+
+The same rubric with other costs and fit modes, on the same 54 drafts:
+
+<!-- BEGIN:judge-variants -->
+| Costs (false pass : false fail) | Fit | In-sample agreement | Held-out agreement | Held-out false passes | Fold thresholds | Licensed |
+|---|---|---:|---:|---:|---|---|
+| 3 : 1 | `threshold` | 44 of 54 | 44 of 54 | 10 | 1.00, 1.00, 1.00, 1.00, 1.00 | no |
+| 3 : 1 | `threshold+weights` | 44 of 54 | 44 of 54 | 10 | 1.00, 1.00, 1.00, 1.00, 1.00 | no |
+| 1 : 1 | `threshold` | 44 of 54 | 44 of 54 | 10 | 0.92, 0.92, 0.92, 0.92, 0.92 | no |
+| 1 : 1 | `threshold+weights` | 44 of 54 | 44 of 54 | 10 | 0.69, 0.69, 0.69, 0.69, 0.69 | no |
+<!-- END:judge-variants -->
+
+Every row lands on 44 of 54, held out and in sample: no threshold or weighting rescues criteria that cannot see the failure. Costs and weight fitting still matter where the criteria disagree with each other, and weight fitting overfits small sets, so fit the threshold only until there are a few hundred labels. The fix here is a better criterion, not a better fit.
+
 ## How the gate decides
 
 The gate blocks a change when **any** of these holds. Thresholds live in `[gate]` in `evalgate.toml` and are reviewed like code.
@@ -650,6 +747,7 @@ src/evalgate/
     hybrid.py            grade_hybrid: code checks then judge                   (v2)
     golden_diff.py       golden cases removed, relabeled or edited vs a base     (v2)
     bias.py              judge probes, model_family, self_preference            (v2)
+    rubric.py            rubric judge: combine, fit, grouped CV, licence         (0.3)
     stats.py             Wilson interval, exact McNemar, sign-flip test, kappa
     gate.py              GatePolicy, paired comparison, the decision
     calibration.py       judge-human agreement, TPR/TNR, position-swap check
@@ -663,6 +761,7 @@ src/evalgate/
     heuristic_judge.py   code checks for three rubric criteria
     standin_judge.py     keyword stand-in for the two open-ended criteria      (v2)
     manifest.py          run manifests with SHA-256 hashes                      (v2)
+    rubric.py            rubric files, criterion scorers, RubricJudge, saved calibrations (0.3)
     cache.py             content-hash cache of predictions and verdicts (sqlite) (v2)
     jsonl.py             loading and saving with validation
     reporting.py         Markdown reports
@@ -754,12 +853,13 @@ The full plan, with what breaks first at each stage, is in [docs/SCALING.md](doc
 
 ## Tests and verification
 
-`make check` runs about 370 tests, reports branch coverage (about 99% at the time of writing) and enforces a 90% floor.
+`make check` runs about 420 tests, reports branch coverage (about 99% at the time of writing) and enforces a 90% floor.
 
 - **Unit tests** for every grader, statistic, category, cost rule, repeat rule and gate rule, including each new gate rule blocking and each one passing.
 - **Property tests** (Hypothesis) for invariants such as "the interval always brackets the point estimate" and "a change that only fixes cases is never blocked for regression".
 - **Reference cross-checks.** The hand-written Wilson interval, exact McNemar test, exact sign-flip test and Cohen's kappa are compared with SciPy, statsmodels and scikit-learn across hundreds of random inputs. The harness has no numerical dependency at run time; these tests are why that is safe.
 - **Run-loop tests** (`tests/test_run.py`): an exception becomes a scored crash; `FatalSystemError` stops serial and parallel runs; a hung case times out without holding up the cases after it; result order is stable with any number of workers; latency is recorded only for model calls; an unpriced model stops the run.
+- **Rubric judge tests** (`tests/test_rubric.py`, `tests/test_rubric_adapter.py`): required criteria fail a draft whatever its score; costs move the threshold the right way; ties lean to the cheaper mistake; weight fitting beats written weights when it should; folds never split a group; unknowns cost the costlier mistake; every malformed rubric file is rejected with a clear message; an edited rubric refuses its old calibration; an unlicensed judge is refused; the committed calibration matches a fresh one.
 - **Bias tests** (`tests/test_bias.py`): each probe catches the judge it is built for (length-biased, length-penalizing, obeying a note in the draft, reading line breaks, not reading the email) and passes one that is not; model families are matched for every family in the PLE model list.
 - **Cache tests** (`tests/test_cache.py`): a second run makes no calls and replays every repeat as its own sample; a changed config or name misses; exceptions and late answers are not stored; parallel workers share the cache; `verify` has no cache flag.
 - **A/A tests** (`tests/test_aa_check.py`): identical groups are never blocked; a drifting system is blocked only in the direction of the drop.
@@ -806,6 +906,7 @@ Retrieved 2026-12-14 to 2026-12-21. Each claim in this README and in `docs/` tha
 12. Yao, S., Shinn, N., Razavi, P., Narasimhan, K. "τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains." 2024. arXiv:2406.12045. https://arxiv.org/abs/2406.12045 (cited for the pass^k definition and estimator; not re-opened for this change)
 13. Connor, R. J. "Sample Size for Testing Differences in Proportions for the Paired-Sample Design." *Biometrics* 43(1), 207-211, 1987. (cited from standard references; not re-opened)
 14. Fisher, R. A. *The Design of Experiments.* Oliver and Boyd, 1935. (the randomization test on paired differences; cited from standard references; not re-opened. The implementation is checked against SciPy's exact permutation test in `tests/test_stats_reference.py`)
+15. Landis, J. R., Koch, G. G. "The Measurement of Observer Agreement for Categorical Data." *Biometrics* 33(1), 159-174, 1977. https://doi.org/10.2307/2529310
 
 Further sources for the statistics (Wilson 1927, McNemar 1947, Cohen 1960) are listed in [docs/METHODS.md](docs/METHODS.md).
 

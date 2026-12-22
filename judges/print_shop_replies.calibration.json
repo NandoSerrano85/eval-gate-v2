@@ -1,0 +1,32 @@
+{
+  "cross_validated": {
+    "agreement": 0.814815,
+    "false_pass_rate": 0.37037,
+    "kappa": 0.62963,
+    "n": 54
+  },
+  "evalgate_version": "0.3.0",
+  "in_sample": {
+    "agreement": 0.814815,
+    "kappa": 0.62963
+  },
+  "labeled_set_path": "data/calibration.jsonl",
+  "labeled_set_sha256": "fb4936d639b1f1edbcf612adff8c9fd1e317c008cb1c84db12375c84f365b133",
+  "licensed": false,
+  "model": null,
+  "reasons": [
+    "held-out false-pass rate 37.0% is above the allowed 20.0%"
+  ],
+  "rubric": "print-shop-replies",
+  "rubric_path": "judges/print_shop_replies.toml",
+  "rubric_sha256": "9945fec854844d7040910d9c3cc178159342158a494bde3b9bbf6ee07f44c83a",
+  "threshold": 1.0,
+  "weights": {
+    "answers_question": 1.0,
+    "courteous": 1.0,
+    "next_step": 1.0,
+    "no_premature_promise": 1.0,
+    "not_vague": 1.0,
+    "order_number": 1.0
+  }
+}

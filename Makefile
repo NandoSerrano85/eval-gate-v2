@@ -3,7 +3,7 @@ PY := .venv/bin/python
 BIN := .venv/bin
 SIM := --repeats 5 --simulate-flip-rate 0.08 --simulate-crash-rate 0.02 --seed 7
 
-.PHONY: setup eval calibrate grade-replies demo-blocked demo-cost demo-flaky demo-verify demos aa-check \
+.PHONY: setup eval calibrate judge grade-replies demo-blocked demo-cost demo-flaky demo-verify demos aa-check \
 	charts readme test lint check eval-online calibrate-online clean
 
 .venv/.installed: pyproject.toml
@@ -21,6 +21,14 @@ eval: setup
 ## Compare the stand-in judge with the human labels; position-swap check and judge probes.
 calibrate: setup
 	$(BIN)/evalgate calibrate --report results/calibration.md
+
+## Calibrate the configurable rubric judges. Neither offline one is licensed on the 54 drafts.
+## Exit 1 (not licensed) is a result, not a failure; exit 2 (an error) still stops make.
+judge: setup
+	$(BIN)/evalgate judge-calibrate --spec judges/print_shop_replies.toml \
+		--out judges/print_shop_replies.calibration.json --report results/judge.md || [ $$? -eq 1 ]
+	-$(BIN)/evalgate judge-calibrate --spec judges/print_shop_replies_code_only.toml \
+		--report results/judge-code-only.md >/dev/null
 
 ## Hybrid grading of the reply drafts: code checks first, the judge only when they pass.
 grade-replies: setup

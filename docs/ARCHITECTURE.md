@@ -16,6 +16,7 @@ src/evalgate/
     hybrid.py        code checks first, judge second                   (v2)
     golden_diff.py   golden cases removed, relabeled or edited vs base (v2)
     bias.py          judge probes, self-preference check               (v2)
+    rubric.py        configurable judge: combine, fit, grouped CV, licence (0.3)
     stats.py         Wilson interval, exact McNemar, sign-flip, kappa
     gate.py          GatePolicy, paired comparison, the decision
     calibration.py   judge-human agreement, TPR/TNR, position swap
@@ -30,6 +31,8 @@ src/evalgate/
     standin_judge.py    keyword stand-in for the open-ended criteria     (v2)
     manifest.py      run manifests: hashes, git commit, model ids        (v2)
     cache.py         content-hash cache of predictions and verdicts      (v2)
+    rubric.py        rubric files, criterion scorers, RubricJudge,
+                     saved calibrations with SHA-256 checks              (0.3)
     jsonl.py         file loading and saving, with validation
     reporting.py     Markdown reports
     charts.py        README charts (matplotlib, optional)
@@ -65,6 +68,8 @@ src/evalgate/
 **Timeouts are per call, with abandoned threads.** Each call gets its full budget from its own start. A hung call is left running in a daemon thread and its answer discarded; the alternative, a pool that waits, lets one hung call time out every case queued behind it (a test covers this).
 
 **Verification has two halves.** Regrading catches an edited file; re-running a seeded sample catches a file the current code no longer produces. Neither catches both. The manifest's golden-set hash catches a result measured on a different set of cases, in `verify` against the current file and in `gate` between the two runs. The manifest also records the git commit and the model ids that answered, so a result can be traced to the code and model snapshot that produced it.
+
+**A judge is fitted, held out, and licensed before it may block.** The rubric judge's threshold and weights are fitted to minimize a stated cost of mistakes, quality is measured on grouped held-out folds, and the calibration file is bound to the rubric file by its SHA-256. Details and reasons are in `JUDGES.md`.
 
 **Hybrid grading short-circuits.** Code checks run first, and a draft that fails one is never sent to the judge. That saves judge calls, makes those verdicts deterministic, and records which criterion failed. `hybrid.py` imports the `Judge` port type; it is the one domain module that does.
 
