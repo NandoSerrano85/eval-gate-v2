@@ -41,7 +41,7 @@ Two kinds of evidence, both produced by `evalgate calibrate --judge <name>`.
 
 The judge grades drafts that a person has labeled pass or fail (`data/calibration.jsonl`). The report gives:
 
-- **Raw agreement** with its sample size and a 95% Wilson interval [4]. With 30 drafts, 90% agreement means anything from the high 70s to the high 90s.
+- **Raw agreement** with its sample size and a 95% Wilson interval [4]. With 54 drafts, 90% agreement means anything from about 80% to about 96%.
 - **Cohen's kappa**: agreement corrected for chance. If 80% of drafts are passes, a judge that passes everything agrees 80% of the time and has kappa 0. Landis and Koch's informal scale reads 0.61-0.80 as substantial and above 0.80 as almost perfect [15].
 - **The confusion table**, because the two kinds of disagreement are not equally bad (section 4).
 - **The disagreement ids**, so a person can read them. Reading the disagreements is the most useful thing in the report: each one is either a judge error or a labeling error.
@@ -156,13 +156,13 @@ The calibration report scores each criterion on its own against the human label.
 
 ## 6. What the committed example shows
 
-All on the 30 synthetic labeled drafts; the README section "A judge calibrated for your use case" carries the generated reports.
+All on the 54 synthetic labeled drafts, 24 of which (pairs c16 to c27) were labeled by an AI assistant and not yet reviewed; the README section "A judge calibrated for your use case" carries the generated reports.
 
-- **The code-only rubric is not licensed.** Three code checks agree on 26 of 30 drafts, but they pass 4 of the 15 bad drafts (27%, above the 20% limit). They cannot see rudeness or a reply to the wrong question.
-- **The full rubric is licensed.** Adding a vagueness pattern, a topic check and a courtesy pattern brings held-out agreement to 28 of 30 with 2 false passes (13%).
+- **The code-only rubric is not licensed.** Three code checks agree on 38 of 54 drafts, but they pass 16 of the 27 bad drafts (59%, above the 20% limit). They cannot see rudeness or a reply to the wrong question.
+- **The full rubric is not licensed either.** Adding a vagueness pattern, a topic check and a courtesy pattern brings held-out agreement to 44 of 54, but it still passes 10 of the 27 bad drafts (37%). Eight of those are from pairs c16 to c27, written to pass every code check; on the first 30 drafts alone it was licensed. A larger, harder labeled set took the licence away, which is the licence working.
 - **Calibration rediscovered the rubric's own rule.** The fitted threshold is 1.0: every criterion must pass, which is what `prompts/rubric.md` says in words. The data agreed with the person who wrote the rubric.
-- **The costs matter.** With equal costs, one fold picks a more lenient threshold, and held-out agreement falls to 26 of 30. With weight fitting it falls to 25 of 30 while in-sample agreement stays at 28: the extra freedom fits the training drafts and generalizes worse. That gap is what held-out evaluation exists to show.
-- **The two remaining misses need a model.** c05a quotes the customer's zip code as the order number; c14a offers a reprint to a customer who asked for a credit. Neither can be caught by these code checks. `judges/print_shop_replies_llm.toml` puts those criteria to a model.
+- **No fit rescues blind criteria.** Every cost ratio and fit mode in the README's variant table lands on 44 of 54 held out. When the criteria cannot see a failure, the fix is a better criterion, not a different threshold.
+- **The misses need a model.** c05a quotes the customer's zip code as the order number; c14a offers a reprint to a customer who asked for a credit; the c16 to c27 misses ignore a deadline, blame the customer, or promise in words no pattern lists. None can be caught by these code checks. `judges/print_shop_replies_llm.toml` puts those criteria to a model.
 
 ## 7. Building a judge for a new use case
 
@@ -176,7 +176,7 @@ All on the 30 synthetic labeled drafts; the README section "A judge calibrated f
 
 ## 8. Limits
 
-- Thirty labeled drafts from one labeler is a small calibration set. Held-out numbers on 30 drafts have intervals 15 to 25 points wide; treat a licence as "no evidence against", not as proof.
+- 54 labeled drafts, 30 from one person and 24 from an AI assistant not yet reviewed, is a small calibration set. Held-out numbers on it have intervals about 20 points wide; treat a licence as "no evidence against", not as proof.
 - Weight fitting searches a 0-3 grid and is capped at 7 criteria; with few labels it overfits, as section 6 shows. Prefer fitting the threshold only until you have a few hundred labels.
 - Model criteria are scored once per draft at calibration time; a model that changes behavior between versions needs recalibration, which is why the calibration file records the model id.
 - The rubric judge is pointwise. It cannot express "draft A is better than draft B for reasons neither has on its own"; a pairwise model judge can, at the cost of position bias.

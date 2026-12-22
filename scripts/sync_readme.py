@@ -126,9 +126,10 @@ def _judge_blocks(items: list) -> dict[str, str]:  # type: ignore[type-arg]
             )
             c = calibrate(rubric, scored)
             folds = ", ".join(f"{t:.2f}" for t in c.fold_thresholds)
+            n = len(scored)
             rows.append(
-                f"| {fp:g} : {ff:g} | `{mode}` | {c.in_sample.agreement.successes} of 30 "
-                f"| {c.cross_validated.agreement.successes} of 30 | {c.cv_outcome.false_pass} "
+                f"| {fp:g} : {ff:g} | `{mode}` | {c.in_sample.agreement.successes} of {n} "
+                f"| {c.cross_validated.agreement.successes} of {n} | {c.cv_outcome.false_pass} "
                 f"| {folds} | {'yes' if c.licensed else 'no'} |"
             )
     return {

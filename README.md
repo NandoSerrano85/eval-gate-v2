@@ -92,9 +92,9 @@ make demos           # four demos; each succeeds only if the gate does what it s
                      #   demo-verify   the baseline results file reproduces
 make grade-replies   # hybrid grading of the 54 reply drafts
 make calibrate       # judge vs human labels, position-swap check, judge probes
-make judge           # calibrate the configurable rubric judges: one licensed, one not
+make judge           # calibrate the configurable rubric judges (neither offline one is licensed)
 make aa-check        # how often the gate blocks a system that did not change
-make check           # ruff, mypy --strict, ~470 tests with branch coverage
+make check           # ruff, mypy --strict, ~420 tests with branch coverage
 make charts readme   # redraw the charts and regenerate every number in this file
 ```
 
@@ -548,7 +548,7 @@ Fitted: threshold 1.000; weights `order_number` 1, `no_premature_promise` 1, `ne
 Licence requires, held out: kappa >= 0.60, agreement >= 80%, false-pass rate <= 20%. Held-out false-pass rate: 16 of 27 drafts a person failed (59.3%).
 <!-- END:judge-code-only -->
 
-The full offline rubric (`judges/print_shop_replies.toml`) adds a vagueness pattern, a topic check and a courtesy pattern, and is licensed:
+The full offline rubric (`judges/print_shop_replies.toml`) adds a vagueness pattern, a topic check and a courtesy pattern. It is not licensed either:
 
 <!-- BEGIN:judge -->
 ## Judge `print-shop-replies`: NOT LICENSED
@@ -582,24 +582,25 @@ Each criterion on its own (score of 0.5 or more counts as a pass):
 
 What the reports say:
 
-- **Adding the open-ended criteria earns the licence.** False passes on held-out drafts fall from 4 of 15 to 2 of 15, under the 20% limit.
+- **The open-ended criteria help, but not enough.** Held-out false passes fall from 16 of 27 to 10 of 27, still above the 20% limit. Pairs c16 to c27 were written to pass every code check and fail the rubric, and the patterns catch only c20b, c21b, c23b and c24b of them.
+- **24 of these labels are unreviewed.** The c16 to c27 drafts were written and labeled by an AI assistant (`"labeled_by": "ai-unreviewed"`), and the licence counts them. A person should check them; if those labels hold, this judge should not gate.
 - **Calibration rediscovered the rubric's own rule.** The fitted threshold is 1.0, so every criterion must pass, which is what `prompts/rubric.md` says in words. Nobody told the fit that.
 - **Held-out equals in-sample here**, because the threshold was the same in every fold. That is the stable case.
 - **Each criterion catches a different slice, and none fails a draft a person passed** (the last-but-one column is all zeros). A criterion with a non-zero count there is wrong or too strict, and no threshold can fix it.
-- **The two remaining misses (c05a, c14a) need a model.** One quotes the customer's zip code as an order number; the other offers a reprint to a customer who asked for a credit. `judges/print_shop_replies_llm.toml` puts those criteria to a model; run it with `--model-judge anthropic`.
+- **The misses need a model.** c05a quotes the customer's zip code as an order number; c14a offers a reprint to a customer who asked for a credit; the c16 to c27 misses ignore a deadline, blame the customer or promise in words no pattern lists. `judges/print_shop_replies_llm.toml` puts those criteria to a model; run it with `--model-judge anthropic`. It has not been run against the live API.
 
-Why held-out evaluation and costs matter, on the same rubric and the same 30 drafts:
+The same rubric with other costs and fit modes, on the same 54 drafts:
 
 <!-- BEGIN:judge-variants -->
 | Costs (false pass : false fail) | Fit | In-sample agreement | Held-out agreement | Held-out false passes | Fold thresholds | Licensed |
 |---|---|---:|---:|---:|---|---|
-| 3 : 1 | `threshold` | 44 of 30 | 44 of 30 | 10 | 1.00, 1.00, 1.00, 1.00, 1.00 | no |
-| 3 : 1 | `threshold+weights` | 44 of 30 | 44 of 30 | 10 | 1.00, 1.00, 1.00, 1.00, 1.00 | no |
-| 1 : 1 | `threshold` | 44 of 30 | 44 of 30 | 10 | 0.92, 0.92, 0.92, 0.92, 0.92 | no |
-| 1 : 1 | `threshold+weights` | 44 of 30 | 44 of 30 | 10 | 0.69, 0.69, 0.69, 0.69, 0.69 | no |
+| 3 : 1 | `threshold` | 44 of 54 | 44 of 54 | 10 | 1.00, 1.00, 1.00, 1.00, 1.00 | no |
+| 3 : 1 | `threshold+weights` | 44 of 54 | 44 of 54 | 10 | 1.00, 1.00, 1.00, 1.00, 1.00 | no |
+| 1 : 1 | `threshold` | 44 of 54 | 44 of 54 | 10 | 0.92, 0.92, 0.92, 0.92, 0.92 | no |
+| 1 : 1 | `threshold+weights` | 44 of 54 | 44 of 54 | 10 | 0.69, 0.69, 0.69, 0.69, 0.69 | no |
 <!-- END:judge-variants -->
 
-In-sample agreement is 28 of 30 in every row. Only the held-out column tells them apart. With equal costs, one fold settles on a more lenient threshold and lets bad drafts through. Letting the fit choose weights as well adds freedom that fits the training drafts and does worse on held-out ones (25 of 30). On 30 labels, fit the threshold only.
+Every row lands on 44 of 54, held out and in sample: no threshold or weighting rescues criteria that cannot see the failure. Costs and weight fitting still matter where the criteria disagree with each other, and weight fitting overfits small sets, so fit the threshold only until there are a few hundred labels. The fix here is a better criterion, not a better fit.
 
 ## How the gate decides
 
@@ -852,7 +853,7 @@ The full plan, with what breaks first at each stage, is in [docs/SCALING.md](doc
 
 ## Tests and verification
 
-`make check` runs about 370 tests, reports branch coverage (about 99% at the time of writing) and enforces a 90% floor.
+`make check` runs about 420 tests, reports branch coverage (about 99% at the time of writing) and enforces a 90% floor.
 
 - **Unit tests** for every grader, statistic, category, cost rule, repeat rule and gate rule, including each new gate rule blocking and each one passing.
 - **Property tests** (Hypothesis) for invariants such as "the interval always brackets the point estimate" and "a change that only fixes cases is never blocked for regression".

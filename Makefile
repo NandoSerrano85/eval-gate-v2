@@ -22,10 +22,11 @@ eval: setup
 calibrate: setup
 	$(BIN)/evalgate calibrate --report results/calibration.md
 
-## Calibrate the configurable rubric judges. The code-only one is expected to fail its licence.
+## Calibrate the configurable rubric judges. Neither offline one is licensed on the 54 drafts.
+## Exit 1 (not licensed) is a result, not a failure; exit 2 (an error) still stops make.
 judge: setup
 	$(BIN)/evalgate judge-calibrate --spec judges/print_shop_replies.toml \
-		--out judges/print_shop_replies.calibration.json --report results/judge.md
+		--out judges/print_shop_replies.calibration.json --report results/judge.md || [ $$? -eq 1 ]
 	-$(BIN)/evalgate judge-calibrate --spec judges/print_shop_replies_code_only.toml \
 		--report results/judge-code-only.md >/dev/null
 

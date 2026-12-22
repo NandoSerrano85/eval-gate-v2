@@ -154,12 +154,26 @@ def test_unscorable_drafts_tie_in_compare(root: Path) -> None:
     assert judge.compare("e", "a", "b") == "tie"
 
 
+def _person_labeled(root: Path, tmp_path: Path) -> Path:
+    """The drafts a person labeled (no ``labeled_by``): the set the full rubric passes.
+
+    The committed set also holds AI-labeled drafts the offline rubric cannot see through,
+    so the licensed path is exercised on this subset.
+    """
+    rows = (root / "data/calibration.jsonl").read_text().splitlines(keepends=True)
+    subset = tmp_path / "person_labeled.jsonl"
+    subset.write_text("".join(r for r in rows if r.strip() and "labeled_by" not in json.loads(r)))
+    return subset
+
+
 def _calibrated(root: Path, tmp_path: Path) -> tuple[Any, Path]:
     spec = load_spec(root / SPEC)
-    items = load_calibration(root / "data/calibration.jsonl")
-    result = calibrate(spec.rubric, score_items(spec.rubric, build_scorers(spec, None), items))
+    labeled = _person_labeled(root, tmp_path)
+    result = calibrate(
+        spec.rubric, score_items(spec.rubric, build_scorers(spec, None), load_calibration(labeled))
+    )
     out = tmp_path / "cal.json"
-    save_calibration(out, spec, result, labeled_set=root / "data/calibration.jsonl", model=None)
+    save_calibration(out, spec, result, labeled_set=labeled, model=None)
     return spec, out
 
 
@@ -234,12 +248,19 @@ def test_cli_judge_calibrate_licenses_and_writes(
 ) -> None:
     out = tmp_path / "cal.json"
     report = tmp_path / "cal.md"
-    assert (
-        main(["judge-calibrate", "--spec", SPEC, "--out", str(out), "--report", str(report)])
-        == EXIT_OK
-    )
-    assert "LICENSED" in report.read_text()
+    labeled = str(_person_labeled(in_repo, tmp_path))
+    args = ["judge-calibrate", "--spec", SPEC, "--set", labeled]
+    assert main([*args, "--out", str(out), "--report", str(report)]) == EXIT_OK
+    assert "## Judge `print-shop-replies`: LICENSED" in report.read_text()
     assert json.loads(out.read_text())["licensed"] is True
+
+
+def test_cli_full_rubric_is_not_licensed_on_the_committed_set(
+    in_repo: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "cal.json"
+    assert main(["judge-calibrate", "--spec", SPEC, "--out", str(out)]) == EXIT_BLOCKED
+    assert json.loads(out.read_text())["licensed"] is False, "written even when not licensed"
 
 
 def test_cli_code_only_rubric_is_not_licensed(in_repo: Path) -> None:
@@ -264,16 +285,17 @@ def test_cli_judge_grade_and_calibrate_with_rubric(
     in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     out = tmp_path / "cal.json"
-    main(["judge-calibrate", "--spec", SPEC, "--out", str(out)])
+    labeled = str(_person_labeled(in_repo, tmp_path))
+    main(["judge-calibrate", "--spec", SPEC, "--set", labeled, "--out", str(out)])
     capsys.readouterr()
     report = tmp_path / "grade.md"
     args = ["--spec", SPEC, "--calibration", str(out)]
-    assert main(["judge-grade", *args, "--report", str(report)]) == EXIT_OK
+    assert main(["judge-grade", *args, "--set", labeled, "--report", str(report)]) == EXIT_OK
     assert "Agreement with the labels in this file: 28 of 30" in report.read_text()
     assert main(["calibrate", "--judge", "rubric", *args]) == EXIT_OK
     printed = capsys.readouterr().out
     assert "Judge: `rubric:print-shop-replies`" in printed
-    assert "Verbosity probe" in printed
+    assert "Judge probes" in printed
 
 
 def test_cli_refuses_unlicensed_unless_allowed(

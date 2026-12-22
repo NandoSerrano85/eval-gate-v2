@@ -12,7 +12,7 @@ make setup        # .venv with dev + charts extras (Python 3.11+)
 make check        # ruff check, ruff format --check, mypy --strict, pytest with coverage (floor 90%)
 make eval         # baseline run
 make demos        # four gate demos; each must end the way its comment says
-make judge        # calibrate the rubric judges (code-only one is expected to fail its licence)
+make judge        # calibrate the rubric judges (neither offline one is licensed on the 54 drafts)
 make charts readme  # redraw docs/images and regenerate every number in README.md
 ```
 
