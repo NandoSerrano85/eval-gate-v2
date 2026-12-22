@@ -53,11 +53,14 @@ from evalgate.domain.hybrid import grade_hybrid
 from evalgate.domain.repeats import RepeatError, majority_vote, summarize_repeats
 from evalgate.domain.rubric import RubricError, calibrate
 from evalgate.domain.taxonomy import CATEGORIES, breakdown
-from evalgate.ports import FatalSystemError, Judge, TaskSystem
+from evalgate.ports import FatalSystemError, InfraError, Judge, TaskSystem
 
 EXIT_OK = 0
 EXIT_BLOCKED = 1
 EXIT_ERROR = 2
+
+# Seconds an API request may take before the client gives up on that attempt.
+CLIENT_TIMEOUT_S = 60.0
 
 
 class CliError(Exception):
@@ -85,7 +88,9 @@ def _anthropic_client() -> object:
         raise CliError(
             "ANTHROPIC_API_KEY is not set; online runs read the key from the environment"
         )
-    return anthropic.Anthropic()
+    # The SDK's default is 10 minutes per attempt with 2 retries, so one hung call could
+    # stall a run for half an hour. These calls answer in seconds.
+    return anthropic.Anthropic(timeout=CLIENT_TIMEOUT_S)
 
 
 def _model(args: argparse.Namespace) -> str:
@@ -313,6 +318,8 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     if args.report:
         _write_text(Path(args.report), report)
     print(report, end="")
+    if decision.invalid:
+        return EXIT_ERROR
     return EXIT_OK if decision.passed else EXIT_BLOCKED
 
 
@@ -446,6 +453,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
             load_calibration(Path(args.set)),
             with_probes=not args.no_probes,
             code_checks=HeuristicJudge().criteria,
+            workers=args.workers,
         )
     finally:
         _close_cache(cache)
@@ -702,7 +710,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-verbosity-probe",
         dest="no_probes",
         action="store_true",
-        help="skip the judge probes (padding, reflow, injection, wrong email)",
+        help="skip the judge probes",
+    )
+    calibrate.add_argument(
+        "--workers", type=int, default=1, help="judge calls to run at once (default 1)"
     )
     calibrate.add_argument("--set", default="data/calibration.jsonl")
     calibrate.add_argument("--prompts-dir", default="prompts")
@@ -746,6 +757,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ValueError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except InfraError as exc:
+        # A judge call the provider failed: the calibration or grading is incomplete.
+        print(f"error: run invalid, the provider failed: {exc}", file=sys.stderr)
         return EXIT_ERROR
 
 

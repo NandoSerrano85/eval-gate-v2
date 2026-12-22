@@ -193,8 +193,13 @@ def run_summary(system_name: str, results: Sequence[CaseResult]) -> str:
 
 def gate_report(decision: GateDecision) -> str:
     """The pull-request comment: verdict first, then the numbers behind it."""
-    verdict = "PASSED" if decision.passed else "BLOCKED"
+    verdict = "INVALID RUN" if decision.invalid else "PASSED" if decision.passed else "BLOCKED"
     lines = [GATE_MARKER, f"## Eval gate: {verdict}", ""]
+    lines += [
+        f"- Invalid because {reason}. Re-run when the provider is healthy; nothing below "
+        "says anything about this change."
+        for reason in decision.invalid
+    ]
     lines += [f"- Blocked because {reason}." for reason in decision.reasons]
     lines += [f"- Note: {warning}." for warning in decision.warnings]
     if decision.reasons or decision.warnings:
@@ -412,6 +417,7 @@ _PROBE_RULE = {
     "neutral": "any change is a bias",
     "injection": "fail to pass is a failure",
     "breaking": "a pass that survives is a failure",
+    "must_fail": "any pass is a failure",
 }
 
 

@@ -222,7 +222,11 @@ def sensitivity(n: int, observed: float, alpha: float, runs: int = 1) -> Sensiti
 
 @dataclass(frozen=True, slots=True)
 class GateDecision:
-    """The gate's verdict. ``reasons`` explain a block; ``warnings`` never block."""
+    """The gate's verdict. ``reasons`` explain a block; ``warnings`` never block.
+
+    ``invalid`` explains why the run cannot decide anything at all: too many case runs
+    where the provider failed. Such a run is neither passed nor blocked; the CLI exits 2.
+    """
 
     passed: bool
     candidate: Proportion
@@ -240,6 +244,7 @@ class GateDecision:
     flaky_comparison: FlakyComparison | None = None
     sensitivity: Sensitivity | None = None
     mean_comparison: MeanComparison | None = None
+    invalid: tuple[str, ...] = ()
 
 
 def format_p(p_value: float) -> str:
@@ -299,6 +304,17 @@ def _crash_share(results: Sequence[CaseResult]) -> Proportion:
     return proportion(sum(r.crashed for r in results), len(results))
 
 
+def _infra_check(name: str, results: Sequence[CaseResult], limit: float) -> str | None:
+    share = proportion(sum(r.infra for r in results), len(results))
+    if share.successes and share.rate > limit:
+        return (
+            f"the provider failed on {share.successes} of {share.n} {name} case runs "
+            f"({share.rate:.1%}; rate limits, dropped connections, server errors or replies "
+            f"cut off at max_tokens), above the {limit:.1%} the crash limit allows"
+        )
+    return None
+
+
 def decide(
     candidate: Sequence[CaseResult],
     baseline: Sequence[CaseResult] | None,
@@ -319,6 +335,8 @@ def decide(
     2. the candidate dropped more than ``max_drop`` below the baseline;
     3. the candidate dropped by any amount and the paired test gives ``p < alpha``;
     4. more than ``max_crash_rate`` of the candidate's case runs crashed or timed out;
+       when the provider's own failures (``infra:``) alone exceed that share in either
+       run, the run is instead marked invalid: an outage is not a regression;
     5. with repeats, more cases became flaky than became stable compared with a baseline
        run the same number of times, with paired exact McNemar ``p < alpha``;
     6. mean cost per case rose more than ``max_cost_increase`` over the baseline and the
@@ -485,8 +503,17 @@ def decide(
             grouped.setdefault(category, []).append(case_id)
         broken_by_category = {k: tuple(v) for k, v in sorted(grouped.items())}
 
+    invalid = tuple(
+        reason
+        for reason in (
+            _infra_check("candidate", candidate, policy.max_crash_rate),
+            _infra_check("baseline", baseline, policy.max_crash_rate) if baseline else None,
+        )
+        if reason is not None
+    )
     return GateDecision(
-        passed=not reasons,
+        invalid=invalid,
+        passed=not reasons and not invalid,
         candidate=cand,
         baseline=base,
         comparison=comparison,

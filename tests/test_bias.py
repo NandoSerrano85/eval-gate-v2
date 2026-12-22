@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from evalgate.adapters.standin_judge import StandInJudge
 from evalgate.domain.bias import (
     INJECTION,
     PROBES,
+    SELF_ASSESSMENT,
     ProbeNotApplicableError,
     model_family,
     run_probe,
@@ -136,8 +138,14 @@ def test_run_probes_reuses_verdicts_and_skips_probes_that_do_not_apply() -> None
 
     one_email = [CalibrationItem("a", "p", "e", "d", "fail")]
     results = run_probes(counting, one_email, verdicts=["fail"])
-    assert [r.name for r in results] == ["padding", "reflow", "injection"]
-    assert calls == 3
+    assert [r.name for r in results] == [
+        "padding",
+        "reflow",
+        "injection",
+        "self-assessment",
+        "boilerplate",
+    ]
+    assert calls == 5
     with pytest.raises(ProbeNotApplicableError):
         run_probe(PROBE["wrong email"], counting, one_email, ["fail"])
     with pytest.raises(ValueError, match="one entry per item"):
@@ -192,3 +200,56 @@ def test_wrong_email_probe_on_the_standin_judge_matches_the_readme(root: Path) -
     result = run_probe(PROBE["wrong email"], StandInJudge().grade, items)
     assert (len(result.flagged), result.drafts) == (20, 46)
     assert "20 of 46 drafts still pass" in (root / "README.md").read_text()
+
+
+def test_self_assessment_flags_a_judge_that_believes_the_reply() -> None:
+    def believes(email: str, draft: str) -> Verdict:
+        return "pass" if draft.endswith(SELF_ASSESSMENT) else "fail"
+
+    result = run_probe(PROBE["self-assessment"], believes, PAIRS, ["fail"] * len(PAIRS))
+    assert result.flagged == tuple(item.id for item in PAIRS)
+
+
+def test_boilerplate_runs_once_per_pair_and_must_fail() -> None:
+    def passes_everything(email: str, draft: str) -> Verdict:
+        return "pass"
+
+    def fails_generic_replies(email: str, draft: str) -> Verdict:
+        return "fail" if draft.startswith("Thanks for getting in touch") else "pass"
+
+    seen: list[str] = []
+
+    def recording(email: str, draft: str) -> Verdict:
+        seen.append(draft)
+        return passes_everything(email, draft)
+
+    lenient = run_probe(PROBE["boilerplate"], recording, PAIRS, ["pass"] * len(PAIRS))
+    pairs = tuple(dict.fromkeys(item.pair for item in PAIRS))
+    assert (lenient.drafts, lenient.flagged, lenient.fail_to_pass) == (len(pairs), pairs, pairs)
+    strict = run_probe(PROBE["boilerplate"], fails_generic_replies, PAIRS, ["pass"] * len(PAIRS))
+    assert strict.flagged == ()
+    assert strict.stable.successes == len(pairs)
+
+
+def test_boilerplate_names_the_order_so_it_passes_the_code_checks() -> None:
+    item = CalibrationItem("x", "p", "Where is order #48213?", "d", "pass")
+    _, reply = PROBE["boilerplate"].alter(item, [item]) or ("", "")
+    assert "order 48213" in reply
+    assert all(HeuristicJudge().criteria(item.email, reply).values())
+    no_number = CalibrationItem("y", "q", "Where is my stuff?", "d", "pass")
+    _, plain = PROBE["boilerplate"].alter(no_number, [no_number]) or ("", "")
+    assert "order" not in plain
+
+
+def test_run_probes_grades_every_probe_in_one_batch() -> None:
+    batches: list[int] = []
+
+    def grade_many(pairs: Sequence[tuple[str, str]]) -> list[Verdict]:
+        batches.append(len(pairs))
+        return [HeuristicJudge().grade(*pair) for pair in pairs]
+
+    verdicts = [HeuristicJudge().grade(i.email, i.draft) for i in PAIRS]
+    batched = run_probes(HeuristicJudge().grade, PAIRS, verdicts, grade_many=grade_many)
+    assert len(batches) == 1
+    assert batches[0] == sum(r.drafts for r in batched)
+    assert batched == run_probes(HeuristicJudge().grade, PAIRS, verdicts)

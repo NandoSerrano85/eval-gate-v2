@@ -20,7 +20,7 @@ src/evalgate/
     stats.py         Wilson interval, exact McNemar, sign-flip, kappa
     gate.py          GatePolicy, paired comparison, the decision
     calibration.py   judge-human agreement, TPR/TNR, position swap
-  ports.py           TaskSystem and Judge protocols, FatalSystemError
+  ports.py           TaskSystem and Judge protocols, FatalSystemError, InfraError
   app.py             use cases: run_eval, run_verify, run_calibration
   adapters/
     rules.py         keyword-rule system, configured by systems/rules.toml
@@ -53,7 +53,7 @@ src/evalgate/
 
 **The system under test is a port.** `TaskSystem.predict(case_id, text)` returns a `Prediction`. The keyword baseline, the LLM and the replay adapter are interchangeable. The system never sees the label.
 
-**A bad answer and a crash are failed cases; a fatal error stops the run.** If the model returns malformed JSON or an intent outside the label set, the adapter returns a `Prediction` with `error` set and the case fails as `no_output` or `invalid_label`. If `predict` raises, `run_eval` records a `crash:` error and the case fails; if it does not answer within `--timeout-s`, a `timeout:` error. Skipping such cases would raise the pass rate of an unreliable system, so they score zero, and the gate blocks on their share alone (v1 let every exception stop the run). Errors that would fail every call the same way (a bad API key, an unknown model) are raised as `FatalSystemError` and stop the run: recording an outage as sixty failures would produce a believable, wrong pass rate.
+**A bad answer and a crash are failed cases; a fatal error stops the run.** If the model returns malformed JSON or an intent outside the label set, the adapter returns a `Prediction` with `error` set and the case fails as `no_output` or `invalid_label`. If `predict` raises, `run_eval` records a `crash:` error and the case fails; if it does not answer within `--timeout-s`, a `timeout:` error. Skipping such cases would raise the pass rate of an unreliable system, so they score zero, and the gate blocks on their share alone (v1 let every exception stop the run). Errors that would fail every call the same way (a bad API key, an unknown model) are raised as `FatalSystemError` and stop the run: recording an outage as sixty failures would produce a believable, wrong pass rate. Failures of the provider rather than the model (rate limits, dropped connections, 5xx after retries, replies cut off at `max_tokens`) are raised as `InfraError` and recorded as `infra:`; they score zero like crashes, but past the crash limit in either run the gate calls the run invalid (exit 2) rather than blocked (exit 1).
 
 **One verdict per case, by majority vote.** With repeats, the paired test needs one outcome per case. A case passes when it passed in more than half of its runs, and a tie fails, so noise is never rounded up. The record kept for a case is a real one from a run that agrees with the majority, so reports never show a prediction the system did not make. Crashes and cost are counted over every run, not the vote.
 

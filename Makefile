@@ -97,7 +97,7 @@ eval-online: setup
 
 calibrate-online: setup
 	$(BIN)/pip install --quiet -e ".[llm]"
-	$(BIN)/evalgate calibrate --judge anthropic --cache results/cache.sqlite \
+	$(BIN)/evalgate calibrate --judge anthropic --workers 4 --cache results/cache.sqlite \
 		--report results/calibration-online.md
 
 clean:
