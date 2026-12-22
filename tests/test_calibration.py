@@ -142,3 +142,24 @@ def test_operating_rates_count_only_drafts_that_pass_the_code_checks() -> None:
     assert report.operating_drafts == 2
     assert (report.operating.tpr.n, report.operating.tnr.n) == (2, 0)
     assert run_calibration(FirstPositionJudge(), _items()).operating is None
+
+
+def test_unreviewed_labels_are_kept_apart_from_human_ones() -> None:
+    items = [
+        *_items(),
+        CalibrationItem("c3a", "c3", "email three", "good draft", "pass", "ai-unreviewed"),
+        CalibrationItem("c3b", "c3", "email three", "bad draft", "fail", "ai-unreviewed"),
+    ]
+
+    def everything_passes(email: str, draft: str) -> dict[str, bool]:
+        return {"ok": True}
+
+    report = run_calibration(FirstPositionJudge(), items, code_checks=everything_passes)
+    assert report.unreviewed == 2
+    assert report.operating is not None
+    assert (report.operating.tpr.n, report.operating.tnr.n) == (3, 3)
+    assert report.human_operating is not None
+    assert report.human_operating_drafts == 4
+    assert (report.human_operating.tpr.n, report.human_operating.tnr.n) == (2, 2)
+    plain = run_calibration(FirstPositionJudge(), _items(), code_checks=everything_passes)
+    assert (plain.unreviewed, plain.human_operating) == (0, None)

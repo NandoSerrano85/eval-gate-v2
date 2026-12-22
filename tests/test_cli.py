@@ -206,8 +206,12 @@ def scratch_repo(root: Path, tmp_path: Path) -> Path:
     return repo
 
 
-def _ci_gate(repo: Path) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"}
+def _ci_gate(repo: Path, **extra_env: str) -> subprocess.CompletedProcess[str]:
+    env = {
+        **os.environ,
+        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+        **extra_env,
+    }
     return subprocess.run(
         ["bash", "scripts/ci_gate.sh", "HEAD"],
         cwd=repo,
@@ -221,7 +225,9 @@ def _ci_gate(repo: Path) -> subprocess.CompletedProcess[str]:
 def test_ci_gate_passes_an_unchanged_tree(scratch_repo: Path) -> None:
     done = _ci_gate(scratch_repo)
     assert done.returncode == 0, done.stderr
-    assert "## Eval gate: PASSED" in (scratch_repo / "results/ci/report.md").read_text()
+    report = (scratch_repo / "results/ci/report.md").read_text()
+    assert "## Eval gate: PASSED" in report
+    assert "Golden set: unchanged against the base (60 cases)." in report
 
 
 def test_ci_gate_blocks_a_broken_system_change(scratch_repo: Path, root: Path) -> None:
@@ -249,3 +255,27 @@ def test_ci_gate_first_run_has_no_baseline(scratch_repo: Path) -> None:
     done = _ci_gate(scratch_repo)
     assert done.returncode == 0, done.stderr
     assert "no baseline run" in (scratch_repo / "results/ci/report.md").read_text()
+
+
+def test_ci_gate_blocks_a_change_that_deletes_or_rewrites_golden_cases(
+    scratch_repo: Path,
+) -> None:
+    golden = scratch_repo / "data/golden.jsonl"
+    rows = golden.read_text().splitlines(keepends=True)
+    rows[1] = rows[1].replace("Where is my order?", "Where is my parcel?")
+    golden.write_text("".join(rows[:-1]))  # rewrite one case, delete the last
+    done = _ci_gate(scratch_repo)
+    assert done.returncode == 1, done.stderr
+    report = (scratch_repo / "results/ci/report.md").read_text()
+    assert "## Eval gate: PASSED" in report, "the gate alone cannot see this"
+    assert "- Removed (1): g060" in report
+    assert "- Text edited (1): g002" in report
+    assert "**Blocked:**" in report
+
+
+def test_ci_gate_accepts_golden_edits_once_reviewed(scratch_repo: Path) -> None:
+    golden = scratch_repo / "data/golden.jsonl"
+    golden.write_text("".join(golden.read_text().splitlines(keepends=True)[:-1]))
+    done = _ci_gate(scratch_repo, EVALGATE_GOLDEN_REVIEWED="1")
+    assert done.returncode == 0, done.stderr
+    assert "Accepted because" in (scratch_repo / "results/ci/report.md").read_text()

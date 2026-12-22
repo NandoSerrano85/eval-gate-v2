@@ -9,6 +9,7 @@ from evalgate.domain.bias import ProbeResult, SelfPreferenceCheck
 from evalgate.domain.calibration import MIN_LABELS_PER_CLASS, JudgeRates
 from evalgate.domain.cost import CostSummary, summarize_cost
 from evalgate.domain.gate import GateDecision, Sensitivity, format_p, pass_rate
+from evalgate.domain.golden_diff import GoldenDiff
 from evalgate.domain.hybrid import HybridReport
 from evalgate.domain.models import INTENTS, CaseResult
 from evalgate.domain.repeats import RepeatSummary, majority_vote, summarize_repeats
@@ -299,6 +300,54 @@ def _rates_text(r: JudgeRates) -> str:
     )
 
 
+GOLDEN_REVIEW_LABEL = "golden-set-reviewed"
+
+
+def golden_diff_report(diff: GoldenDiff, *, allowed: bool) -> str:
+    """The golden-set section of the gate report: what changed, and whether it blocks."""
+    if not diff.changed:
+        return f"Golden set: unchanged against the base ({diff.head_cases} cases).\n"
+    lines = [
+        f"### Golden set changed: {diff.base_cases} cases at the base, "
+        f"{diff.head_cases} in this change",
+        "",
+    ]
+    for title, ids in (
+        ("Removed", diff.removed),
+        ("Relabeled (intent or order number)", diff.relabeled),
+        ("Text edited", diff.edited),
+        ("Added", diff.added),
+    ):
+        if ids:
+            lines.append(f"- {title} ({len(ids)}): " + ", ".join(ids))
+    if diff.needs_review and allowed:
+        lines += [
+            "",
+            f"Accepted because the pull request carries the `{GOLDEN_REVIEW_LABEL}` label. "
+            "Both runs above were scored on the changed set.",
+        ]
+    elif diff.needs_review:
+        lines += [
+            "",
+            "**Blocked:** this change removes, relabels or rewrites cases it is graded on, "
+            "so a passing gate could mean the failing cases were edited away. An eval owner "
+            f"who has checked the edits can add the `{GOLDEN_REVIEW_LABEL}` label to accept "
+            "them.",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def _thin_warning(r: JudgeRates) -> list[str]:
+    if not r.thin:
+        return []
+    return [
+        "",
+        f"Too few labels to trust these rates: {min(r.tpr.n, r.tnr.n)} in the smaller "
+        f"class, against at least {MIN_LABELS_PER_CLASS} needed. Label more drafts "
+        "that pass the code checks, especially ones a human fails.",
+    ]
+
+
 def calibration_report(report: CalibrationReport) -> str:
     """Judge calibration: agreement with its sample size, the confusion table, the swap check."""
     a, s = report.agreement, report.swap
@@ -328,12 +377,21 @@ def calibration_report(report: CalibrationReport) -> str:
             f"ones hybrid grading sends to a judge ({o.tpr.n} human pass, {o.tnr.n} human "
             f"fail): {_rates_text(o)}",
         ]
-        if o.thin:
+        lines += _thin_warning(o)
+    if report.unreviewed:
+        lines += [
+            "",
+            f"**Provisional:** {report.unreviewed} of {a.agreement.n} labels have not been "
+            "checked by a person (`labeled_by` is set), and every rate above counts them. "
+            "A judge from the same model family as the labeler is partly grading itself.",
+        ]
+        h = report.human_operating
+        if h is not None:
             lines += [
                 "",
-                f"Too few labels to trust these rates: {min(o.tpr.n, o.tnr.n)} in the smaller "
-                f"class, against at least {MIN_LABELS_PER_CLASS} needed. Label more drafts "
-                "that pass the code checks, especially ones a human fails.",
+                f"Human labels only, on the {report.human_operating_drafts} code-passing "
+                f"drafts ({h.tpr.n} human pass, {h.tnr.n} human fail): {_rates_text(h)}",
+                *_thin_warning(h),
             ]
     lines += [
         "",

@@ -5,6 +5,8 @@ name: eval-gate
 # exposes secrets to code from a fork. Do not switch this to `pull_request_target`.
 on:
   pull_request:
+    # labeled/unlabeled re-run the gate when an eval owner adds `golden-set-reviewed`.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -23,13 +25,15 @@ jobs:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       REPO: ${{ github.repository }}
+      # Lets a reviewed change remove, relabel or rewrite golden cases (scripts/ci_gate.sh).
+      EVALGATE_GOLDEN_REVIEWED: ${{ contains(github.event.pull_request.labels.*.name, 'golden-set-reviewed') && '1' || '0' }}
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The gate reads the system config and policy from the base commit.
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
           cache: pip

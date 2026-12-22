@@ -148,6 +148,7 @@ def load_calibration(path: Path) -> list[CalibrationItem]:
                 email=_require_str(path, number, row, "email"),
                 draft=_require_str(path, number, row, "draft"),
                 human_label="pass" if label == "pass" else "fail",
+                labeled_by=_optional_str(path, number, row, "labeled_by"),
             )
         )
     if not items:

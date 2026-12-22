@@ -116,3 +116,12 @@ def test_ci_script_is_executable_in_git(root: Path) -> None:
     if not staged:
         return  # not a git checkout (e.g. an sdist)
     assert staged.startswith("100755 "), staged
+
+
+def test_workflow_actions_are_pinned_to_commits(root: Path) -> None:
+    """A tag can be moved to malicious code (tj-actions, 2025); a commit SHA cannot."""
+    for workflow in (root / ".github/workflows").glob("*.yml"):
+        for line in workflow.read_text().splitlines():
+            if "uses:" in line:
+                ref = line.split("uses:", 1)[1].split("#", 1)[0].strip()
+                assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", ref), (workflow.name, ref)
