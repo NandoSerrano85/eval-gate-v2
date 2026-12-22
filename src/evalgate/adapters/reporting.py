@@ -6,13 +6,14 @@ from collections.abc import Sequence
 
 from evalgate.app import CalibrationReport, VerifyReport
 from evalgate.domain.bias import ProbeResult, SelfPreferenceCheck
-from evalgate.domain.calibration import MIN_LABELS_PER_CLASS, JudgeRates
+from evalgate.domain.calibration import MIN_LABELS_PER_CLASS, JudgeRates, Retest
 from evalgate.domain.cost import CostSummary, summarize_cost
 from evalgate.domain.gate import GateDecision, Sensitivity, format_p, pass_rate
 from evalgate.domain.golden_diff import GoldenDiff
 from evalgate.domain.hybrid import HybridReport
 from evalgate.domain.models import INTENTS, CaseResult
 from evalgate.domain.repeats import RepeatSummary, majority_vote, summarize_repeats
+from evalgate.domain.review import GoldenAudit, ReviewScore
 from evalgate.domain.rubric import JudgeCalibration, Rubric
 from evalgate.domain.stats import Proportion, proportion
 from evalgate.domain.taxonomy import DESCRIPTIONS, FailureBreakdown, breakdown, primary_category
@@ -609,5 +610,81 @@ def rubric_grade_report(
             f"Agreement with the labels in this file: {agreed} of {len(labeled)} "
             f"({_rate(p)}; 95% interval {_interval(p)}). If this is the calibration set, "
             "the number is in sample and optimistic.",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def retest_report(report: Retest, judge_name: str) -> str:
+    """Markdown summary of a judge test-retest run."""
+    share = report.share
+    lines = [
+        f"## Judge test-retest: `{judge_name}`",
+        "",
+        f"Every draft graded {report.times} times, each call made afresh (no cache). "
+        f"Verdict changed on {share.successes} of {share.n} drafts ({_rate(share)}; 95% "
+        f"Wilson interval {_interval(share)}).",
+    ]
+    if report.unstable:
+        lines += [
+            "",
+            "Unstable drafts: " + ", ".join(report.unstable),
+            "",
+            "A cached calibration froze whichever verdict came first on these drafts. Their "
+            "share is the judge's own flake rate: a gate that relies on this judge inherits it.",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def review_report(score: ReviewScore, sheet_name: str) -> str:
+    """Markdown summary of a person's blind labels against the existing ones."""
+    a = score.agreement
+    lines = [
+        f"## Blind review: `{sheet_name}`",
+        "",
+        f"A person labeled {a.n} drafts without seeing the existing labels. They agree on "
+        f"{a.successes} of {a.n} ({_rate(a)}; 95% Wilson interval {_interval(a)}); Cohen's "
+        f"kappa {score.kappa:.2f}.",
+    ]
+    if score.disagreements:
+        lines += ["", "| Draft | Existing label | Person's label | Reason |", "|---|---|---|---|"]
+        lines += [f"| {i} | {old} | {new} | {why} |" for i, old, new, why in score.disagreements]
+    if score.unlabeled:
+        lines += ["", f"Not labeled yet ({len(score.unlabeled)}): " + ", ".join(score.unlabeled)]
+    if score.missing_reasons:
+        lines += [
+            "",
+            f"Labels without a reason ({len(score.missing_reasons)}): "
+            + ", ".join(score.missing_reasons)
+            + ". Add one before applying.",
+        ]
+    lines += [
+        "",
+        "Where the person disagrees, their label is the one to keep: `review-score --apply` "
+        "writes it into the set.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def golden_audit_report(audit: GoldenAudit, sheet_name: str) -> str:
+    """Markdown summary of a second reader's labels on golden cases a system failed."""
+    a = audit.intent_agreement
+    lines = [
+        f"## Golden-set audit: `{sheet_name}`",
+        "",
+        f"A second reader labeled {a.n} cases that a system failed. Intent agrees with the "
+        f"golden label on {a.successes} of {a.n} ({_rate(a)}; 95% Wilson interval "
+        f"{_interval(a)}).",
+    ]
+    if audit.disagreements:
+        lines += ["", "| Case | Field | Golden | Second reader | Reason |", "|---|---|---|---|---|"]
+        lines += [
+            f"| {i} | {field} | {old} | {new} | {why} |"
+            for i, field, old, new, why in audit.disagreements
+        ]
+        lines += [
+            "",
+            "Each row is a candidate label error. Settle it with the labeling guide in "
+            "`data/README.md`; a relabel goes through a pull request with the "
+            "`golden-set-reviewed` label.",
         ]
     return "\n".join(lines) + "\n"

@@ -13,9 +13,10 @@ import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
-from evalgate.adapters import manifest, reporting
+from evalgate.adapters import manifest, reporting, review_sheet
 from evalgate.adapters.anthropic_llm import (
     DEFAULT_MODEL,
+    EFFORTS,
     AnthropicJudge,
     AnthropicRater,
     AnthropicSystem,
@@ -44,13 +45,22 @@ from evalgate.adapters.rubric import (
 from evalgate.adapters.rules import RulesConfigError, RulesSystem, load_rules
 from evalgate.adapters.simulated import FaultInjectingSystem
 from evalgate.adapters.standin_judge import StandInJudge
-from evalgate.app import CalibrationError, run_calibration, run_eval, run_verify
+from evalgate.app import CalibrationError, run_calibration, run_eval, run_retest, run_verify
 from evalgate.domain.bias import self_preference
 from evalgate.domain.cost import CostSummary, Price, PricingError, models_used, summarize_cost
 from evalgate.domain.gate import GateError, GatePolicy, decide, pass_rate
 from evalgate.domain.golden_diff import diff_golden
 from evalgate.domain.hybrid import grade_hybrid
 from evalgate.domain.repeats import RepeatError, majority_vote, summarize_repeats
+from evalgate.domain.review import (
+    HumanLabel,
+    audit_golden,
+    failing_cases,
+    needs_review,
+    score_review,
+    shuffled,
+    shuffled_cases,
+)
 from evalgate.domain.rubric import RubricError, calibrate
 from evalgate.domain.taxonomy import CATEGORIES, breakdown
 from evalgate.ports import FatalSystemError, InfraError, Judge, TaskSystem
@@ -97,6 +107,14 @@ def _model(args: argparse.Namespace) -> str:
     return str(args.model or os.environ.get("EVALGATE_MODEL") or DEFAULT_MODEL)
 
 
+def _effort(args: argparse.Namespace) -> str | None:
+    """The requested effort level, or ``None`` for the model's default."""
+    effort = getattr(args, "effort", None) or os.environ.get("EVALGATE_EFFORT") or None
+    if effort is not None and effort not in EFFORTS:
+        raise CliError(f"effort must be one of {', '.join(EFFORTS)}, got {effort!r}")
+    return effort
+
+
 def _base_system(args: argparse.Namespace) -> TaskSystem:
     if args.system == "rules":
         return RulesSystem(load_rules(Path(args.rules_config)))
@@ -105,7 +123,12 @@ def _base_system(args: argparse.Namespace) -> TaskSystem:
             raise CliError("--system recorded needs --recorded PATH")
         return RecordedSystem(load_predictions(Path(args.recorded)))
     prompt = _read_text(Path(args.prompt))
-    return AnthropicSystem(_anthropic_client(), prompt, _model(args))  # type: ignore[arg-type]
+    return AnthropicSystem(
+        _anthropic_client(),  # type: ignore[arg-type]
+        prompt,
+        _model(args),
+        _effort(args),
+    )
 
 
 def _build_system(args: argparse.Namespace) -> TaskSystem:
@@ -142,7 +165,11 @@ def _rater(args: argparse.Namespace, spec: RubricSpec) -> AnthropicRater | None:
             f"{spec.path} has model criteria; pass --model-judge anthropic "
             "(needs the 'llm' extra and ANTHROPIC_API_KEY)"
         )
-    return AnthropicRater(_anthropic_client(), _model(args))  # type: ignore[arg-type]
+    return AnthropicRater(
+        _anthropic_client(),  # type: ignore[arg-type]
+        _model(args),
+        effort=_effort(args),
+    )
 
 
 def _rubric_judge(args: argparse.Namespace) -> tuple[RubricJudge, bool]:
@@ -180,7 +207,9 @@ def _judge_provenance(args: argparse.Namespace) -> str:
         f"`{name}` {manifest.sha256_file(prompts / name)[:12]}"
         for name in ("judge_grade.md", "judge_compare.md")
     )
-    return f"\nJudge model: `{_model(args)}`. Judge prompt SHA-256 (first 12): {hashes}.\n"
+    effort = _effort(args)
+    model = _model(args) + (f"` at effort `{effort}" if effort else "")
+    return f"\nJudge model: `{model}`. Judge prompt SHA-256 (first 12): {hashes}.\n"
 
 
 def _build_judge(args: argparse.Namespace) -> Judge:
@@ -196,6 +225,7 @@ def _build_judge(args: argparse.Namespace) -> Judge:
         _read_text(prompts / "judge_grade.md"),
         _read_text(prompts / "judge_compare.md"),
         _model(args),
+        effort=_effort(args),
     )
 
 
@@ -293,6 +323,43 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.summary:
         _write_text(Path(args.summary), summary)
     print(summary, end="")
+    return EXIT_OK
+
+
+def _cmd_holdout(args: argparse.Namespace) -> int:
+    """Run a sealed holdout and print one aggregate line, never a per-case result.
+
+    A holdout that reports which cases failed can be tuned against, one run at a time,
+    until it is just another training set. So this writes no results file and names no
+    case: the pass rate with its interval, and how many runs crashed, is all it gives.
+    """
+    path = Path(args.set)
+    if not path.exists():
+        raise CliError(
+            f"{path} does not exist; put 20-50 real, de-identified emails there in the "
+            "golden-set format (data/private/ is ignored by git)"
+        )
+    cases = load_cases(path)
+    results = run_eval(
+        _build_system(args),
+        cases,
+        repeats=args.repeats,
+        workers=args.workers,
+        timeout_s=args.timeout_s,
+        pricing=load_pricing(Path(args.policy)),
+        strict_pricing=not args.allow_unpriced,
+    )
+    rate = pass_rate(majority_vote(results))
+    crashed = sum(r.crashed for r in results)
+    infra = sum(r.infra for r in results)
+    cost = summarize_cost(results)
+    print(
+        f"Sealed holdout ({len(cases)} cases, {args.repeats} run(s) each): passed "
+        f"{rate.successes} of {rate.n} ({rate.rate:.1%}; 95% Wilson interval {rate.low:.1%} "
+        f"to {rate.high:.1%}). Case runs that crashed or timed out: {crashed} of "
+        f"{len(results)}, of them provider failures: {infra}. Cost ${cost.cost_usd:.4f}. "
+        "Per-case results are not shown, so the holdout cannot be tuned against."
+    )
     return EXIT_OK
 
 
@@ -464,6 +531,64 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_judge_retest(args: argparse.Namespace) -> int:
+    judge = _build_judge(args)  # never cached: a cache would replay the first verdict
+    try:
+        report = run_retest(
+            judge, load_calibration(Path(args.set)), times=args.times, workers=args.workers
+        )
+    except ValueError as exc:
+        raise CliError(str(exc)) from exc
+    text = reporting.retest_report(report, judge.name) + _judge_provenance(args)
+    if args.report:
+        _write_text(Path(args.report), text)
+    print(text, end="")
+    return EXIT_OK
+
+
+def _cmd_review_sheet(args: argparse.Namespace) -> int:
+    out = Path(args.out)
+    if args.failing:
+        runs = [load_results(Path(path)) for path in args.failing]
+        cases = failing_cases(runs, load_cases(Path(args.golden)))
+        review_sheet.write_golden_sheet(out, shuffled_cases(cases, args.seed))
+        print(f"wrote {len(cases)} failed golden cases to {out}; fill in intent and reason")
+        return EXIT_OK
+    queue_path = Path(args.queue)
+    queue = load_calibration(queue_path) if queue_path.exists() else []
+    items = needs_review(load_calibration(Path(args.set)), queue)
+    review_sheet.write_draft_sheet(out, shuffled(items, args.seed))
+    print(f"wrote {len(items)} drafts to {out}; fill in label (pass or fail) and reason")
+    return EXIT_OK
+
+
+def _cmd_review_score(args: argparse.Namespace) -> int:
+    sheet = Path(args.sheet)
+    kind, labels, ids = review_sheet.read_sheet(sheet)
+    if kind == "golden":
+        audit = audit_golden(load_cases(Path(args.golden)), labels)  # type: ignore[arg-type]
+        text = reporting.golden_audit_report(audit, sheet.name)
+    else:
+        set_path, queue_path = Path(args.set), Path(args.queue)
+        calibration = load_calibration(set_path)
+        queue = load_calibration(queue_path) if queue_path.exists() else []
+        existing = {item.id: item.human_label for item in [*calibration, *queue]}
+        human = [label for label in labels if isinstance(label, HumanLabel)]
+        text = reporting.review_report(score_review(existing, human, ids), sheet.name)
+        if args.apply:
+            count, promoted = review_sheet.apply_to_files(
+                set_path, queue_path, calibration, queue, human
+            )
+            text += (
+                f"\nApplied: {count} drafts now carry a person's label; pairs moved from the "
+                f"queue into the set: {', '.join(promoted) or 'none'}. Re-run `make readme`.\n"
+            )
+    if args.report:
+        _write_text(Path(args.report), text)
+    print(text, end="")
+    return EXIT_OK
+
+
 def _cmd_charts(args: argparse.Namespace) -> int:
     try:
         from evalgate.adapters import charts
@@ -546,6 +671,12 @@ def _cmd_charts(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+_EFFORT_HELP = (
+    "thinking effort for Anthropic calls (default: $EVALGATE_EFFORT or the model's own); "
+    "part of the cache key"
+)
+
+
 def _judge_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model-judge",
@@ -553,6 +684,7 @@ def _judge_model_args(parser: argparse.ArgumentParser) -> None:
         help="backend for model criteria in the rubric (none needed for code-only rubrics)",
     )
     parser.add_argument("--model", help=f"model id for model criteria (default: {DEFAULT_MODEL})")
+    parser.add_argument("--effort", choices=EFFORTS, help=_EFFORT_HELP)
 
 
 def _rubric_args(parser: argparse.ArgumentParser, *, required: bool = True) -> None:
@@ -581,6 +713,7 @@ def _system_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--recorded", help="predictions to replay with --system recorded")
     parser.add_argument("--prompt", default="prompts/classify.md")
     parser.add_argument("--model", help=f"model id (default: $EVALGATE_MODEL or {DEFAULT_MODEL})")
+    parser.add_argument("--effort", choices=EFFORTS, help=_EFFORT_HELP)
     parser.add_argument(
         "--simulate-flip-rate",
         type=float,
@@ -621,6 +754,19 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--out", default="results/run.jsonl")
     run.add_argument("--summary", help="also write the summary table to this Markdown file")
     run.set_defaults(handler=_cmd_run)
+
+    holdout = sub.add_parser(
+        "holdout", help="run a sealed holdout set and print only the aggregate pass rate"
+    )
+    _system_args(holdout)
+    holdout.set_defaults(golden=None)
+    holdout.add_argument("--set", default="data/private/holdout.jsonl")
+    holdout.add_argument("--repeats", type=_positive_int, default=1, help="runs per case")
+    holdout.add_argument("--workers", type=_positive_int, default=1, help="parallel calls")
+    holdout.add_argument("--timeout-s", type=float, help="seconds per case")
+    holdout.add_argument("--policy", default="evalgate.toml", help="file holding [pricing]")
+    holdout.add_argument("--allow-unpriced", action="store_true")
+    holdout.set_defaults(handler=_cmd_holdout)
 
     gate = sub.add_parser("gate", help="decide whether a candidate run may merge")
     gate.add_argument("--candidate", required=True)
@@ -671,6 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
     replies.add_argument("--set", default="data/calibration.jsonl")
     replies.add_argument("--prompts-dir", default="prompts")
     replies.add_argument("--model", help=f"judge model id (default: {DEFAULT_MODEL})")
+    replies.add_argument("--effort", choices=EFFORTS, help=_EFFORT_HELP)
     replies.add_argument(
         "--system-model", help="model that wrote the drafts, for the self-preference check"
     )
@@ -720,9 +867,52 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument(
         "--model", help=f"model id (default: $EVALGATE_MODEL or {DEFAULT_MODEL})"
     )
+    calibrate.add_argument("--effort", choices=EFFORTS, help=_EFFORT_HELP)
     calibrate.add_argument("--cache", help=_CACHE_HELP)
     calibrate.add_argument("--report", help="write the Markdown report here")
     calibrate.set_defaults(handler=_cmd_calibrate)
+
+    retest = sub.add_parser(
+        "judge-retest", help="grade every draft several times, uncached; count changed verdicts"
+    )
+    retest.add_argument("--judge", choices=["heuristic", "standin", "anthropic"], default="standin")
+    retest.add_argument("--times", type=int, default=3, help="gradings per draft (default 3)")
+    retest.add_argument("--workers", type=int, default=1, help="judge calls to run at once")
+    retest.add_argument("--set", default="data/calibration.jsonl")
+    retest.add_argument("--prompts-dir", default="prompts")
+    retest.add_argument("--model", help=f"model id (default: $EVALGATE_MODEL or {DEFAULT_MODEL})")
+    retest.add_argument("--effort", choices=EFFORTS, help=_EFFORT_HELP)
+    retest.add_argument("--report", help="write the Markdown report here")
+    retest.set_defaults(handler=_cmd_judge_retest)
+
+    sheet = sub.add_parser(
+        "review-sheet", help="write a blind sheet of drafts (or failed golden cases) to label"
+    )
+    sheet.add_argument("--out", default="results/review/drafts.csv")
+    sheet.add_argument("--set", default="data/calibration.jsonl")
+    sheet.add_argument("--queue", default="data/calibration_queue.jsonl")
+    sheet.add_argument("--seed", type=int, default=0, help="shuffle seed")
+    sheet.add_argument(
+        "--failing",
+        nargs="+",
+        metavar="RESULTS",
+        help="instead: golden cases any of these runs failed, for a second reader",
+    )
+    sheet.add_argument("--golden", default="data/golden.jsonl")
+    sheet.set_defaults(handler=_cmd_review_sheet)
+
+    score = sub.add_parser(
+        "review-score", help="compare a filled-in review sheet with the existing labels"
+    )
+    score.add_argument("--sheet", required=True)
+    score.add_argument("--set", default="data/calibration.jsonl")
+    score.add_argument("--queue", default="data/calibration_queue.jsonl")
+    score.add_argument("--golden", default="data/golden.jsonl")
+    score.add_argument(
+        "--apply", action="store_true", help="write the person's draft labels into the set"
+    )
+    score.add_argument("--report", help="write the Markdown report here")
+    score.set_defaults(handler=_cmd_review_score)
 
     charts = sub.add_parser("charts", help="render the README charts from two result files")
     charts.add_argument("--baseline", required=True)

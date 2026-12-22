@@ -1,0 +1,56 @@
+name: live-eval
+
+# A scheduled, uncached run of the golden set against the live model, on main only.
+# The pull-request gate cannot see the provider change a model's behaviour under the same
+# id, and a cache would freeze the old answers, so this run uses no cache and records the
+# model ids the provider reported. It never runs on a pull request, so the API key is
+# never exposed to code a pull request changed.
+#
+# Setup: create the `live-eval` environment (Settings > Environments), add the secret
+# ANTHROPIC_API_KEY there, ideally a key with a low spend limit, and optionally require a
+# reviewer. Without the secret the job says so and stops without failing.
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-eval
+  cancel-in-progress: false
+
+jobs:
+  live:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: live-eval
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[llm]"
+
+      - name: Run the golden set against the live model, uncached
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "No ANTHROPIC_API_KEY in the live-eval environment; nothing was run." >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          status=0
+          evalgate run --system anthropic --repeats 3 --workers 4 --timeout-s 60 \
+            --out results/live.jsonl --summary results/live.md || status=$?
+          {
+            echo "## Live eval on main ($(git rev-parse --short HEAD))"
+            echo
+            cat results/live.md 2>/dev/null || echo "The run stopped before writing a summary (exit $status)."
+            echo
+            echo "Manifest: \`$(cat results/live.manifest.json 2>/dev/null)\`"
+          } >>"$GITHUB_STEP_SUMMARY"
+          exit "$status"

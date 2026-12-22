@@ -399,3 +399,71 @@ def test_the_default_online_model_has_a_price(root: Path) -> None:
     """Without a row the first online run stops as unpriced."""
     price = load_pricing(root / "evalgate.toml")[DEFAULT_MODEL]
     assert 0 < price.input_per_mtok < price.output_per_mtok
+
+
+def test_effort_reaches_the_adapter_and_the_manifest(
+    in_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    class Messages:
+        def create(self, **kwargs: Any) -> Any:
+            sent.append(kwargs)
+            reply = json.dumps({"intent": "other", "order_number": None})
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text=reply)],
+                stop_reason="end_turn",
+                usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+            )
+
+    def anthropic_client(**kwargs: Any) -> Any:
+        return SimpleNamespace(messages=Messages())
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=anthropic_client))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
+    out = tmp_path / "low.jsonl"
+    args = ["run", "--system", "anthropic", "--effort", "low", "--out", str(out)]
+    assert main(args) == EXIT_OK
+    assert {call["output_config"]["effort"] for call in sent} == {"low"}
+    manifest = json.loads((tmp_path / "low.manifest.json").read_text())
+    assert manifest["system"] == f"anthropic:{DEFAULT_MODEL}@effort=low"
+
+
+def test_a_bad_effort_from_the_environment_exits_2(
+    in_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EVALGATE_EFFORT", "extreme")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda **_: None))
+    out = str(tmp_path / "x.jsonl")
+    assert main(["run", "--system", "anthropic", "--out", out]) == EXIT_ERROR
+
+
+def test_judge_retest_reports_a_deterministic_judge_as_stable(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = tmp_path / "retest.md"
+    assert main(["judge-retest", "--times", "2", "--workers", "2", "--report", str(report)]) == 0
+    assert "Verdict changed on 0 of 54 drafts" in report.read_text()
+    assert main(["judge-retest", "--times", "1"]) == EXIT_ERROR
+
+
+def test_holdout_prints_one_aggregate_line_and_no_case_ids(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    holdout = tmp_path / "holdout.jsonl"
+    holdout.write_text("".join((in_repo / "data/golden.jsonl").read_text().splitlines(True)[:20]))
+    before = set(tmp_path.iterdir())
+    assert main(["holdout", "--set", str(holdout)]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert out.startswith("Sealed holdout (20 cases, 1 run(s) each): passed ")
+    assert "95% Wilson interval" in out
+    assert "g0" not in out, "a holdout must not name its cases"
+    assert set(tmp_path.iterdir()) == before, "a holdout writes no per-case results"
+
+
+def test_holdout_without_a_file_explains_where_it_goes(
+    in_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["holdout", "--set", str(tmp_path / "missing.jsonl")]) == EXIT_ERROR
+    assert "ignored by git" in capsys.readouterr().err

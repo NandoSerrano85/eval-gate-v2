@@ -279,3 +279,34 @@ def test_ci_gate_accepts_golden_edits_once_reviewed(scratch_repo: Path) -> None:
     done = _ci_gate(scratch_repo, EVALGATE_GOLDEN_REVIEWED="1")
     assert done.returncode == 0, done.stderr
     assert "Accepted because" in (scratch_repo / "results/ci/report.md").read_text()
+
+
+def test_ci_gate_says_when_the_check_was_re_run(scratch_repo: Path) -> None:
+    done = _ci_gate(scratch_repo, GITHUB_RUN_ATTEMPT="3")
+    assert done.returncode == 0, done.stderr
+    lines = (scratch_repo / "results/ci/report.md").read_text().splitlines()
+    assert lines[1] == "## Eval gate: PASSED"
+    assert lines[3].startswith("- **Run attempt 3.** This check was re-run.")
+
+
+def test_ci_gate_is_silent_on_a_first_attempt_that_leaves_the_harness_alone(
+    scratch_repo: Path,
+) -> None:
+    done = _ci_gate(scratch_repo, GITHUB_RUN_ATTEMPT="1")
+    assert done.returncode == 0, done.stderr
+    report = (scratch_repo / "results/ci/report.md").read_text()
+    assert "Run attempt" not in report
+    assert "Harness changed" not in report
+
+
+def test_ci_gate_warns_when_the_change_edits_its_own_grader(scratch_repo: Path) -> None:
+    grader = scratch_repo / "src/evalgate/domain/graders.py"
+    grader.parent.mkdir(parents=True)
+    grader.write_text("# base\n")
+    _git(scratch_repo, "add", "-A")
+    _git(scratch_repo, "commit", "-q", "-m", "grader")
+    grader.write_text("# every case passes now\n")
+    done = _ci_gate(scratch_repo)
+    assert done.returncode == 0, done.stderr
+    report = (scratch_repo / "results/ci/report.md").read_text()
+    assert "- **Harness changed in this change:** src/evalgate/domain/graders.py." in report

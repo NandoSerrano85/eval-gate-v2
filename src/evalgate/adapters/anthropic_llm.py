@@ -138,14 +138,18 @@ def _structured_call(
     user: str,
     schema: dict[str, Any],
     max_tokens: int,
+    effort: str | None = None,
 ) -> tuple[dict[str, Any], Usage]:
+    output_config: dict[str, Any] = {"format": {"type": "json_schema", "schema": schema}}
+    if effort is not None:
+        output_config["effort"] = effort
     try:
         response = client.messages.create(
             model=model,
             max_tokens=max_tokens,
             system=system,
             messages=[{"role": "user", "content": user}],
-            output_config={"format": {"type": "json_schema", "schema": schema}},
+            output_config=output_config,
         )
     except Exception as exc:
         if type(exc).__name__ in FATAL_ERRORS:
@@ -174,15 +178,39 @@ def _structured_call(
     return parsed, usage
 
 
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _name(model: str, effort: str | None) -> str:
+    """The adapter's name, which the cache namespace and the manifest record.
+
+    Effort changes the answers as surely as the model does, so it is part of the name:
+    runs at two effort levels never share cached answers.
+
+    Raises:
+        ValueError: for an effort level the API does not accept.
+    """
+    if effort is not None and effort not in EFFORTS:
+        raise ValueError(f"effort must be one of {', '.join(EFFORTS)}, got {effort!r}")
+    return f"anthropic:{model}" + (f"@effort={effort}" if effort else "")
+
+
 class AnthropicSystem:
     """Classify an email with an LLM. The system prompt is a file under ``prompts/``."""
 
-    def __init__(self, client: MessagesClient, prompt: str, model: str = DEFAULT_MODEL) -> None:
+    def __init__(
+        self,
+        client: MessagesClient,
+        prompt: str,
+        model: str = DEFAULT_MODEL,
+        effort: str | None = None,
+    ) -> None:
+        self.name = _name(model, effort)
         self._client = client
         self._prompt = prompt
         self._model = model
+        self._effort = effort
         self.model = model
-        self.name = f"anthropic:{model}"
 
     def predict(self, case_id: str, text: str) -> Prediction:
         """Return the model's label, or a failed prediction if its output is unusable."""
@@ -194,6 +222,7 @@ class AnthropicSystem:
                 user=f"<email>\n{text}\n</email>",
                 schema=_CLASSIFY_SCHEMA,
                 max_tokens=2000,
+                effort=self._effort,
             )
         except MalformedOutputError as exc:
             return Prediction(intent=None, order_number=None, error=str(exc), usage=exc.usage)
@@ -242,14 +271,16 @@ class AnthropicJudge:
         compare_prompt: str,
         model: str = DEFAULT_MODEL,
         nonce: Callable[[], str] = new_nonce,
+        effort: str | None = None,
     ) -> None:
+        self.name = _name(model, effort)
+        self._effort = effort
         self._client = client
         self._nonce = nonce
         self._grade_prompt = grade_prompt
         self._compare_prompt = compare_prompt
         self._model = model
         self.model = model
-        self.name = f"anthropic:{model}"
         # Judge spend is tracked here because the Judge port returns bare verdicts.
         self.usage = Usage(model=model)
         self._lock = threading.Lock()
@@ -273,6 +304,7 @@ class AnthropicJudge:
                 user=_tagged(self._nonce(), email=email, draft=draft),
                 schema=_GRADE_SCHEMA,
                 max_tokens=4000,
+                effort=self._effort,
             )
         except MalformedOutputError as exc:
             self._add(exc.usage)
@@ -295,6 +327,7 @@ class AnthropicJudge:
                 user=_tagged(self._nonce(), email=email, first_draft=first, second_draft=second),
                 schema=_COMPARE_SCHEMA,
                 max_tokens=4000,
+                effort=self._effort,
             )
         except MalformedOutputError as exc:
             self._add(exc.usage)
@@ -336,8 +369,14 @@ class AnthropicRater:
     """
 
     def __init__(
-        self, client: MessagesClient, model: str = DEFAULT_MODEL, system: str = RATE_SYSTEM_PROMPT
+        self,
+        client: MessagesClient,
+        model: str = DEFAULT_MODEL,
+        system: str = RATE_SYSTEM_PROMPT,
+        effort: str | None = None,
     ) -> None:
+        self.name = _name(model, effort)
+        self._effort = effort
         self._client = client
         self._system = system
         self.model = model
@@ -357,6 +396,7 @@ class AnthropicRater:
                 ),
                 schema=_RATE_SCHEMA,
                 max_tokens=4000,
+                effort=self._effort,
             )
         except MalformedOutputError as exc:
             self._add(exc.usage)
