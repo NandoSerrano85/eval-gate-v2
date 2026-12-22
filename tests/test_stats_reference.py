@@ -10,7 +10,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from evalgate.domain.stats import cohen_kappa, mcnemar_exact, wilson_interval
+from evalgate.domain.stats import cohen_kappa, mcnemar_exact, sign_flip_test, wilson_interval
 
 scipy_stats = pytest.importorskip("scipy.stats")
 proportion_mod = pytest.importorskip("statsmodels.stats.proportion")
@@ -78,3 +78,27 @@ def test_kappa_matches_scikit_learn(pairs: list[tuple[str, str]]) -> None:
         return  # scikit-learn returns NaN when only one label is present
     expected = sklearn_metrics.cohen_kappa_score(first, second)
     assert cohen_kappa(first, second) == pytest.approx(expected, abs=1e-9)
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    st.integers(min_value=1, max_value=5).flatmap(
+        lambda k: st.lists(st.tuples(st.integers(0, k), st.integers(0, k)), min_size=2, max_size=11)
+    )
+)
+def test_sign_flip_matches_scipy_exact_permutation_test(pairs: list[tuple[int, int]]) -> None:
+    # Per-case pass counts of two arms. SciPy's paired ("samples") permutation test swaps
+    # the two values of a case, which flips the sign of its difference; with
+    # n_resamples=inf it enumerates all 2^n swaps, so both p-values are exact.
+    np = pytest.importorskip("numpy")
+    candidate = np.array([c for c, _ in pairs], dtype=float)
+    baseline = np.array([b for _, b in pairs], dtype=float)
+    expected = scipy_stats.permutation_test(
+        (candidate, baseline),
+        lambda x, y, axis: np.sum(x - y, axis=axis),
+        permutation_type="samples",
+        vectorized=True,
+        n_resamples=np.inf,
+        alternative="two-sided",
+    ).pvalue
+    assert sign_flip_test([c - b for c, b in pairs]) == pytest.approx(expected, abs=1e-9)

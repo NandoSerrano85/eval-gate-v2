@@ -67,6 +67,8 @@ class CostSummary:
     cost_usd: float
     mean_latency_ms: float
     p95_latency_ms: float
+    # Model ids that answered, as the adapters reported them, sorted. Empty offline.
+    models: tuple[str, ...] = ()
 
     @property
     def cost_per_case(self) -> float:
@@ -103,7 +105,13 @@ def summarize_cost(results: Sequence[CaseResult]) -> CostSummary:
         cost_usd=sum(r.usage.cost_usd for r in results),
         mean_latency_ms=statistics.fmean(latencies) if latencies else 0.0,
         p95_latency_ms=_p95(sorted(latencies)),
+        models=models_used(results),
     )
+
+
+def models_used(results: Sequence[CaseResult]) -> tuple[str, ...]:
+    """Distinct model ids that made at least one call in ``results``, sorted."""
+    return tuple(sorted({r.usage.model for r in results if r.usage.calls and r.usage.model}))
 
 
 def relative_change(before: float, after: float) -> float | None:

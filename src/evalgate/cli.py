@@ -20,6 +20,7 @@ from evalgate.adapters.anthropic_llm import (
     AnthropicRater,
     AnthropicSystem,
 )
+from evalgate.adapters.cache import Cache, CachingJudge, CachingSystem
 from evalgate.adapters.heuristic_judge import HeuristicJudge
 from evalgate.adapters.jsonl import (
     DataError,
@@ -45,8 +46,9 @@ from evalgate.adapters.simulated import FaultInjectingSystem
 from evalgate.adapters.standin_judge import StandInJudge
 from evalgate.app import CalibrationError, run_calibration, run_eval, run_verify
 from evalgate.domain.bias import self_preference
-from evalgate.domain.cost import CostSummary, Price, PricingError, summarize_cost
+from evalgate.domain.cost import CostSummary, Price, PricingError, models_used, summarize_cost
 from evalgate.domain.gate import GateError, GatePolicy, decide, pass_rate
+from evalgate.domain.golden_diff import diff_golden
 from evalgate.domain.hybrid import grade_hybrid
 from evalgate.domain.repeats import RepeatError, majority_vote, summarize_repeats
 from evalgate.domain.rubric import RubricError, calibrate
@@ -160,6 +162,22 @@ def _rubric_judge(args: argparse.Namespace) -> tuple[RubricJudge, bool]:
     return judge, saved.licensed
 
 
+def _judge_provenance(args: argparse.Namespace) -> str:
+    """For a model judge, the hashes of the prompts it was given; empty offline.
+
+    A judge's agreement with humans holds only for the prompt and model it was measured
+    with, so a report states both.
+    """
+    if args.judge != "anthropic":
+        return ""
+    prompts = Path(args.prompts_dir)
+    hashes = ", ".join(
+        f"`{name}` {manifest.sha256_file(prompts / name)[:12]}"
+        for name in ("judge_grade.md", "judge_compare.md")
+    )
+    return f"\nJudge model: `{_model(args)}`. Judge prompt SHA-256 (first 12): {hashes}.\n"
+
+
 def _build_judge(args: argparse.Namespace) -> Judge:
     if args.judge == "heuristic":
         return HeuristicJudge()
@@ -206,19 +224,52 @@ def load_pricing(path: Path) -> dict[str, Price]:
         raise CliError(f"{path}: invalid pricing table ({exc})") from exc
 
 
+def _open_cache(args: argparse.Namespace) -> Cache | None:
+    return Cache(Path(args.cache)) if getattr(args, "cache", None) else None
+
+
+def _close_cache(cache: Cache | None) -> None:
+    if cache is not None:
+        print(cache.summary(), file=sys.stderr)
+        cache.close()
+
+
+def _prompts_sha256(args: argparse.Namespace) -> str:
+    prompts = Path(args.prompts_dir)
+    return "".join(
+        manifest.sha256_file(prompts / name) for name in ("judge_grade.md", "judge_compare.md")
+    )
+
+
+def _cached_judge(args: argparse.Namespace, cache: Cache | None) -> Judge:
+    judge = _build_judge(args)
+    if cache is None:
+        return judge
+    prompts = _prompts_sha256(args) if args.judge == "anthropic" else None
+    return CachingJudge(judge, cache, prompts)
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     system = _build_system(args)
     golden = Path(args.golden)
     cases = load_cases(golden)
-    results = run_eval(
-        system,
-        cases,
-        repeats=args.repeats,
-        workers=args.workers,
-        timeout_s=args.timeout_s,
-        pricing=load_pricing(Path(args.policy)),
-        strict_pricing=not args.allow_unpriced,
-    )
+    config = _config_path(args)
+    cache = _open_cache(args)
+    if cache is not None:
+        config_sha = manifest.sha256_file(config) if config else None
+        system = CachingSystem(system, cache, config_sha, timeout_s=args.timeout_s)
+    try:
+        results = run_eval(
+            system,
+            cases,
+            repeats=args.repeats,
+            workers=args.workers,
+            timeout_s=args.timeout_s,
+            pricing=load_pricing(Path(args.policy)),
+            strict_pricing=not args.allow_unpriced,
+        )
+    finally:
+        _close_cache(cache)
     out = Path(args.out)
     save_results(out, results)
     manifest.save(
@@ -226,9 +277,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         manifest.build(
             system=system.name,
             golden=golden,
-            config=_config_path(args),
+            config=config,
             repeats=args.repeats,
             cases=len(cases),
+            models=models_used(results),
+            cached=cache.hits if cache is not None else 0,
         ),
     )
     summary = reporting.run_summary(system.name, results)
@@ -238,8 +291,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _check_same_golden(candidate: Path, baseline: Path) -> None:
+    """Refuse two runs whose manifests show different golden sets.
+
+    Case ids alone can match while the texts or labels behind them changed. Runs without
+    a manifest (older results files) are compared by case id only.
+    """
+    cand_file, base_file = manifest.manifest_path(candidate), manifest.manifest_path(baseline)
+    if cand_file.exists() and base_file.exists():
+        manifest.check_same_golden(manifest.load(base_file), manifest.load(cand_file))
+
+
 def _cmd_gate(args: argparse.Namespace) -> int:
     policy = load_policy(Path(args.policy))
+    if args.baseline:
+        _check_same_golden(Path(args.candidate), Path(args.baseline))
     candidate = load_results(Path(args.candidate))
     baseline = load_results(Path(args.baseline)) if args.baseline else None
     decision = decide(candidate, baseline, policy)
@@ -248,6 +314,15 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         _write_text(Path(args.report), report)
     print(report, end="")
     return EXIT_OK if decision.passed else EXIT_BLOCKED
+
+
+def _cmd_golden_diff(args: argparse.Namespace) -> int:
+    diff = diff_golden(load_cases(Path(args.base)), load_cases(Path(args.head)))
+    text = reporting.golden_diff_report(diff, allowed=args.allow_changes)
+    if args.report:
+        _write_text(Path(args.report), text)
+    print(text, end="")
+    return EXIT_BLOCKED if diff.needs_review and not args.allow_changes else EXIT_OK
 
 
 def _cmd_summarize(args: argparse.Namespace) -> int:
@@ -293,9 +368,14 @@ def _cmd_grade_replies(args: argparse.Namespace) -> int:
             "family; use a judge from another family, or pass --allow-self-judging to accept "
             "the risk"
         )
-    judge = _build_judge(args)
-    report = grade_hybrid(HeuristicJudge().criteria, judge, load_calibration(Path(args.set)))
-    text = reporting.hybrid_report(report, check)
+    cache = _open_cache(args)
+    try:
+        report = grade_hybrid(
+            HeuristicJudge().criteria, _cached_judge(args, cache), load_calibration(Path(args.set))
+        )
+    finally:
+        _close_cache(cache)
+    text = reporting.hybrid_report(report, check) + _judge_provenance(args)
     if args.report:
         _write_text(Path(args.report), text)
     print(text, end="")
@@ -359,12 +439,17 @@ def _cmd_judge_grade(args: argparse.Namespace) -> int:
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
-    report = run_calibration(
-        _build_judge(args),
-        load_calibration(Path(args.set)),
-        probe_verbosity=not args.no_verbosity_probe,
-    )
-    text = reporting.calibration_report(report)
+    cache = _open_cache(args)
+    try:
+        report = run_calibration(
+            _cached_judge(args, cache),
+            load_calibration(Path(args.set)),
+            with_probes=not args.no_probes,
+            code_checks=HeuristicJudge().criteria,
+        )
+    finally:
+        _close_cache(cache)
+    text = reporting.calibration_report(report) + _judge_provenance(args)
     if args.report:
         _write_text(Path(args.report), text)
     print(text, end="")
@@ -503,6 +588,9 @@ def _system_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seed", type=int, default=0, help="seed for simulation and sampling")
 
 
+_CACHE_HELP = "sqlite file of earlier answers; an unchanged input is not paid for again"
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser; kept separate so tests can inspect it."""
     parser = argparse.ArgumentParser(prog="evalgate", description=__doc__)
@@ -521,6 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="record cost as 0 for a model with no price instead of stopping",
     )
+    run.add_argument("--cache", help=_CACHE_HELP)
     run.add_argument("--out", default="results/run.jsonl")
     run.add_argument("--summary", help="also write the summary table to this Markdown file")
     run.set_defaults(handler=_cmd_run)
@@ -531,6 +620,17 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--policy", default="evalgate.toml")
     gate.add_argument("--report", help="write the Markdown report here")
     gate.set_defaults(handler=_cmd_gate)
+
+    golden = sub.add_parser(
+        "golden-diff", help="list golden cases removed, relabeled or edited against a base"
+    )
+    golden.add_argument("--base", required=True, help="the golden set at the base revision")
+    golden.add_argument("--head", default="data/golden.jsonl", help="the golden set to check")
+    golden.add_argument(
+        "--allow-changes", action="store_true", help="report the changes without blocking"
+    )
+    golden.add_argument("--report", help="write the Markdown section here")
+    golden.set_defaults(handler=_cmd_golden_diff)
 
     summarize = sub.add_parser("summarize", help="print the summary of an existing results file")
     summarize.add_argument("--results", required=True)
@@ -567,6 +667,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--system-model", help="model that wrote the drafts, for the self-preference check"
     )
     replies.add_argument("--allow-self-judging", action="store_true")
+    replies.add_argument("--cache", help=_CACHE_HELP)
     replies.add_argument("--report", help="write the Markdown report here")
     replies.set_defaults(handler=_cmd_grade_replies)
 
@@ -597,13 +698,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _rubric_args(calibrate, required=False)
     calibrate.add_argument(
-        "--no-verbosity-probe", action="store_true", help="skip the padding test"
+        "--no-probes",
+        "--no-verbosity-probe",
+        dest="no_probes",
+        action="store_true",
+        help="skip the judge probes (padding, reflow, injection, wrong email)",
     )
     calibrate.add_argument("--set", default="data/calibration.jsonl")
     calibrate.add_argument("--prompts-dir", default="prompts")
     calibrate.add_argument(
         "--model", help=f"model id (default: $EVALGATE_MODEL or {DEFAULT_MODEL})"
     )
+    calibrate.add_argument("--cache", help=_CACHE_HELP)
     calibrate.add_argument("--report", help="write the Markdown report here")
     calibrate.set_defaults(handler=_cmd_calibrate)
 

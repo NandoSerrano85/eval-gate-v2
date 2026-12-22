@@ -42,7 +42,7 @@ Two kinds of evidence, both produced by `evalgate calibrate --judge <name>`.
 The judge grades drafts that a person has labeled pass or fail (`data/calibration.jsonl`). The report gives:
 
 - **Raw agreement** with its sample size and a 95% Wilson interval [4]. With 30 drafts, 90% agreement means anything from the high 70s to the high 90s.
-- **Cohen's kappa**: agreement corrected for chance. If 80% of drafts are passes, a judge that passes everything agrees 80% of the time and has kappa 0. Landis and Koch's informal scale reads 0.61-0.80 as substantial and above 0.80 as almost perfect [12].
+- **Cohen's kappa**: agreement corrected for chance. If 80% of drafts are passes, a judge that passes everything agrees 80% of the time and has kappa 0. Landis and Koch's informal scale reads 0.61-0.80 as substantial and above 0.80 as almost perfect [15].
 - **The confusion table**, because the two kinds of disagreement are not equally bad (section 4).
 - **The disagreement ids**, so a person can read them. Reading the disagreements is the most useful thing in the report: each one is either a judge error or a labeling error.
 

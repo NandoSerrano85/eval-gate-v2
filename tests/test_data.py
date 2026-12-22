@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -33,15 +34,23 @@ def test_golden_order_numbers_appear_in_the_email(root: Path) -> None:
 
 def test_calibration_set_shape(root: Path) -> None:
     items = load_calibration(root / "data/calibration.jsonl")
-    assert len(items) == 30
+    assert len(items) == 54
     pairs = Counter(item.pair for item in items)
-    assert len(pairs) == 15
+    assert len(pairs) == 27
     assert set(pairs.values()) == {2}
     for pair in pairs:
         labels = sorted(item.human_label for item in items if item.pair == pair)
         emails = {item.email for item in items if item.pair == pair}
         assert labels == ["fail", "pass"], pair
         assert len(emails) == 1, pair
+
+
+def test_unreviewed_labels_are_marked_and_counted_in_the_readme(root: Path) -> None:
+    rows = [json.loads(line) for line in (root / "data/calibration.jsonl").read_text().splitlines()]
+    marks = [row["labeled_by"] for row in rows if "labeled_by" in row]
+    assert set(marks) <= {"ai-unreviewed"}
+    if marks:
+        assert f"Unreviewed labels on {len(marks)} drafts" in (root / "README.md").read_text()
 
 
 def test_calibration_emails_come_from_the_golden_set(root: Path) -> None:
@@ -95,13 +104,24 @@ def test_no_secrets_committed(root: Path) -> None:
 
 
 def test_ci_script_is_executable_in_git(root: Path) -> None:
-    # The workflow runs scripts/ci_gate.sh directly; without the bit it exits 126.
+    # The workflow runs `scripts/ci_gate.sh` directly, so git must store it as 100755.
+    # The tests below call it through `bash`, which would not notice a missing bit.
     staged = subprocess.run(
         ["git", "ls-files", "-s", "scripts/ci_gate.sh"],
         cwd=root,
         capture_output=True,
         text=True,
         check=False,
-    )
-    if staged.stdout:  # skipped outside a git checkout
-        assert staged.stdout.startswith("100755"), staged.stdout
+    ).stdout
+    if not staged:
+        return  # not a git checkout (e.g. an sdist)
+    assert staged.startswith("100755 "), staged
+
+
+def test_workflow_actions_are_pinned_to_commits(root: Path) -> None:
+    """A tag can be moved to malicious code (tj-actions, 2025); a commit SHA cannot."""
+    for workflow in (root / ".github/workflows").glob("*.yml"):
+        for line in workflow.read_text().splitlines():
+            if "uses:" in line:
+                ref = line.split("uses:", 1)[1].split("#", 1)[0].strip()
+                assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", ref), (workflow.name, ref)

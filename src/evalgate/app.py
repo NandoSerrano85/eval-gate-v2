@@ -12,8 +12,15 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
-from evalgate.domain.bias import VerbosityProbe, verbosity_probe
-from evalgate.domain.calibration import Agreement, PositionSwap, judge_agreement, position_swap
+from evalgate.domain.bias import ProbeResult, run_probes
+from evalgate.domain.calibration import (
+    Agreement,
+    JudgeRates,
+    PositionSwap,
+    judge_agreement,
+    judge_rates,
+    position_swap,
+)
 from evalgate.domain.cost import Price, price_usage
 from evalgate.domain.graders import grade_case
 from evalgate.domain.models import CalibrationItem, Case, CaseResult, Prediction, Verdict, Winner
@@ -213,7 +220,18 @@ class CalibrationReport:
     judge_name: str
     agreement: Agreement
     swap: PositionSwap
-    verbosity: VerbosityProbe | None = None
+    probes: tuple[ProbeResult, ...] = ()
+    rates: JudgeRates | None = None
+    # Rates on the drafts that pass every code check: the only drafts hybrid grading
+    # sends to a judge, and so the ones its rates must be measured on.
+    operating: JudgeRates | None = None
+    operating_drafts: int = 0
+    # Labels no person has checked (``labeled_by`` set), and the operating rates on the
+    # human labels alone. A judge validated on labels from its own model family is
+    # partly grading itself, so the human-only figure is the one to trust.
+    unreviewed: int = 0
+    human_operating: JudgeRates | None = None
+    human_operating_drafts: int = 0
 
 
 class CalibrationError(ValueError):
@@ -221,9 +239,21 @@ class CalibrationError(ValueError):
 
 
 def run_calibration(
-    judge: Judge, items: Sequence[CalibrationItem], *, probe_verbosity: bool = True
+    judge: Judge,
+    items: Sequence[CalibrationItem],
+    *,
+    with_probes: bool = True,
+    code_checks: Callable[[str, str], Mapping[str, bool]] | None = None,
 ) -> CalibrationReport:
-    """Grade every draft, compare each pair in both orders, and run the padding probe.
+    """Grade every draft, compare each pair in both orders, and run the judge probes.
+
+    The probes reuse the verdicts on the drafts as written, so each costs one judge
+    call per probed draft.
+
+    With ``code_checks``, the judge's true-positive and true-negative rates are also
+    reported on the drafts that pass every check, the judge's operating distribution in
+    hybrid grading. Drafts that fail a code check never reach the judge there, so
+    counting them flatters it. No extra judge calls are made.
 
     Raises:
         CalibrationError: if any pair does not hold exactly two drafts.
@@ -232,6 +262,23 @@ def run_calibration(
     agreement = judge_agreement(
         [item.id for item in items], [item.human_label for item in items], verdicts
     )
+    rates = judge_rates([item.human_label for item in items], verdicts)
+    operating: JudgeRates | None = None
+    human_operating: JudgeRates | None = None
+    seen = human_seen = 0
+    unreviewed = sum(item.labeled_by is not None for item in items)
+    if code_checks is not None:
+        kept = [
+            (item, verdict)
+            for item, verdict in zip(items, verdicts, strict=True)
+            if all(code_checks(item.email, item.draft).values())
+        ]
+        seen = len(kept)
+        operating = judge_rates([i.human_label for i, _ in kept], [v for _, v in kept])
+        if unreviewed:
+            human = [(i, v) for i, v in kept if i.labeled_by is None]
+            human_seen = len(human)
+            human_operating = judge_rates([i.human_label for i, _ in human], [v for _, v in human])
 
     pairs: dict[str, list[CalibrationItem]] = {}
     for item in items:
@@ -251,5 +298,11 @@ def run_calibration(
         judge_name=judge.name,
         agreement=agreement,
         swap=position_swap(pair_ids, original, swapped),
-        verbosity=verbosity_probe(judge.grade, items) if probe_verbosity else None,
+        probes=run_probes(judge.grade, items, verdicts) if with_probes else (),
+        rates=rates,
+        operating=operating,
+        operating_drafts=seen,
+        unreviewed=unreviewed,
+        human_operating=human_operating,
+        human_operating_drafts=human_seen,
     )

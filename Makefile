@@ -3,7 +3,7 @@ PY := .venv/bin/python
 BIN := .venv/bin
 SIM := --repeats 5 --simulate-flip-rate 0.08 --simulate-crash-rate 0.02 --seed 7
 
-.PHONY: setup eval calibrate judge grade-replies demo-blocked demo-cost demo-flaky demo-verify demos \
+.PHONY: setup eval calibrate judge grade-replies demo-blocked demo-cost demo-flaky demo-verify demos aa-check \
 	charts readme test lint check eval-online calibrate-online clean
 
 .venv/.installed: pyproject.toml
@@ -18,7 +18,7 @@ setup: .venv/.installed
 eval: setup
 	$(BIN)/evalgate run --out results/baseline.jsonl --summary results/baseline.md
 
-## Compare the stand-in judge with the human labels; position-swap and padding probes.
+## Compare the stand-in judge with the human labels; position-swap check and judge probes.
 calibrate: setup
 	$(BIN)/evalgate calibrate --report results/calibration.md
 
@@ -46,10 +46,12 @@ demo-cost: setup
 	@$(BIN)/evalgate gate --baseline results/small_model.jsonl --candidate results/large_model.jsonl --report results/gate-cost.md; \
 	code=$$?; echo "gate exit code: $$code (1 expected)"; test $$code -eq 1
 
-## The same rules with SIMULATED noise and crashes, run 5 times. Succeeds only if blocked.
-demo-flaky: eval
+## The same rules with SIMULATED noise and crashes, run 5 times, against the noise-free
+## rules also run 5 times (the gate compares runs of equal repeats). Succeeds only if blocked.
+demo-flaky: setup
+	$(BIN)/evalgate run --repeats 5 --out results/baseline-5.jsonl >/dev/null
 	$(BIN)/evalgate run $(SIM) --out results/flaky.jsonl --summary results/flaky.md >/dev/null
-	@$(BIN)/evalgate gate --baseline results/baseline.jsonl --candidate results/flaky.jsonl --report results/gate-flaky.md; \
+	@$(BIN)/evalgate gate --baseline results/baseline-5.jsonl --candidate results/flaky.jsonl --report results/gate-flaky.md; \
 	code=$$?; echo "gate exit code: $$code (1 expected)"; test $$code -eq 1
 
 ## Verify the baseline results file reproduces (regrade + re-run a sample).
@@ -57,6 +59,13 @@ demo-verify: eval
 	$(BIN)/evalgate verify --results results/baseline.jsonl --sample 20 --require-manifest --report results/verify.md
 
 demos: demo-blocked demo-cost demo-flaky demo-verify
+
+## A/A check: the SIMULATED noisy system run 20 times, split into 4 arms of 5, every arm
+## gated against every other. Prints how often the gate blocks a system against itself.
+aa-check: setup
+	$(BIN)/evalgate run --repeats 20 --simulate-flip-rate 0.08 --simulate-crash-rate 0.02 \
+		--seed 11 --out results/aa.jsonl >/dev/null
+	$(PY) scripts/aa_check.py --results results/aa.jsonl --arm-repeats 5
 
 ## Redraw every README chart from the runs above.
 charts: demo-blocked demo-cost demo-flaky
@@ -83,11 +92,12 @@ check: lint test
 eval-online: setup
 	$(BIN)/pip install --quiet -e ".[llm]"
 	$(BIN)/evalgate run --system anthropic --repeats 3 --workers 4 --timeout-s 60 \
-		--out results/online.jsonl --summary results/online.md
+		--cache results/cache.sqlite --out results/online.jsonl --summary results/online.md
 
 calibrate-online: setup
 	$(BIN)/pip install --quiet -e ".[llm]"
-	$(BIN)/evalgate calibrate --judge anthropic --report results/calibration-online.md
+	$(BIN)/evalgate calibrate --judge anthropic --cache results/cache.sqlite \
+		--report results/calibration-online.md
 
 clean:
 	rm -rf results .pytest_cache .mypy_cache .ruff_cache .coverage htmlcov

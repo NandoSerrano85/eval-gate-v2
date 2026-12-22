@@ -6,13 +6,16 @@ things a single run cannot:
 
 - the spread of the pass rate across runs (is a 2-point drop bigger than the noise?),
 - per-case *flakiness* (cases that pass in some runs and fail in others), and
-- a stable per-case verdict for the paired test, by majority vote across runs.
+- a stable per-case verdict for the paired test, by majority vote across runs, and
+- pass^k, the chance a case passes k runs in a row: what a user who asks the same
+  question more than once experiences.
 
 Results from repeated runs share case ids and differ in ``run_index``.
 """
 
 from __future__ import annotations
 
+import math
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -53,6 +56,8 @@ class RepeatSummary:
     cases: int
     pass_rates: tuple[float, ...]
     flaky: tuple[str, ...]
+    # Runs each case passed, in case-id order. Crashes and timeouts count as failures.
+    passes_per_case: tuple[int, ...] = ()
 
     @property
     def mean(self) -> float:
@@ -74,6 +79,24 @@ class RepeatSummary:
         """Share of cases whose verdict was not the same in every run."""
         return len(self.flaky) / self.cases if self.cases else 0.0
 
+    def pass_hat(self, k: int) -> float:
+        """pass^k: estimated chance that a case passes ``k`` runs in a row.
+
+        Per case, ``C(c, k) / C(n, k)`` with ``c`` passes in ``n`` runs is the unbiased
+        estimator of p^k (tau-bench, Yao et al. 2024); the plug-in ``(c / n) ** k``
+        overstates it. Averaged over cases. ``pass_hat(1)`` is the mean pass rate and
+        ``pass_hat(runs)`` is the share of cases that passed every run.
+
+        Raises:
+            ValueError: if ``k`` is not between 1 and the number of runs.
+        """
+        if not 1 <= k <= self.runs:
+            raise ValueError(f"k must be between 1 and {self.runs}, got {k}")
+        if not self.passes_per_case:
+            return 0.0
+        total = math.comb(self.runs, k)
+        return statistics.fmean(math.comb(c, k) / total for c in self.passes_per_case)
+
 
 def summarize_repeats(results: Sequence[CaseResult]) -> RepeatSummary:
     """Pass rate per run and the list of flaky cases."""
@@ -81,13 +104,19 @@ def summarize_repeats(results: Sequence[CaseResult]) -> RepeatSummary:
     if not runs:
         return RepeatSummary(runs=0, cases=0, pass_rates=(), flaky=())
     rates = tuple(sum(r.passed for r in run) / len(run) for run in runs.values())
-    outcomes: dict[str, set[bool]] = {}
+    passes: dict[str, int] = {}
     for run in runs.values():
         for r in run:
-            outcomes.setdefault(r.case_id, set()).add(r.passed)
-    flaky = tuple(sorted(cid for cid, seen in outcomes.items() if len(seen) > 1))
-    first = next(iter(runs.values()))
-    return RepeatSummary(runs=len(runs), cases=len(first), pass_rates=rates, flaky=flaky)
+            passes[r.case_id] = passes.get(r.case_id, 0) + int(r.passed)
+    k = len(runs)
+    flaky = tuple(sorted(cid for cid, c in passes.items() if 0 < c < k))
+    return RepeatSummary(
+        runs=k,
+        cases=len(passes),
+        pass_rates=rates,
+        flaky=flaky,
+        passes_per_case=tuple(passes[cid] for cid in sorted(passes)),
+    )
 
 
 def majority_vote(results: Sequence[CaseResult]) -> list[CaseResult]:

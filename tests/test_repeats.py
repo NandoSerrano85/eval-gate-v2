@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import replace
 
 import pytest
 from conftest import make_result
+from hypothesis import given
+from hypothesis import strategies as st
 
 from evalgate.domain.models import CaseResult
-from evalgate.domain.repeats import RepeatError, majority_vote, split_runs, summarize_repeats
+from evalgate.domain.repeats import (
+    RepeatError,
+    RepeatSummary,
+    majority_vote,
+    split_runs,
+    summarize_repeats,
+)
 
 
 def _runs(table: dict[str, list[bool]]) -> list[CaseResult]:
@@ -72,3 +81,43 @@ def test_runs_must_cover_the_same_cases() -> None:
 def test_a_run_may_not_repeat_a_case() -> None:
     with pytest.raises(RepeatError, match="repeats a case id"):
         split_runs([make_result("a"), make_result("a")])
+
+
+def test_pass_hat_matches_the_unbiased_estimator() -> None:
+    s = summarize_repeats(
+        _runs({"a": [True, True, True, True, False], "b": [True] * 5, "c": [False] * 5})
+    )
+    assert s.passes_per_case == (4, 5, 0)
+    # Case a: C(4, 3) / C(5, 3) = 0.4, not the plug-in 0.8^3 = 0.512.
+    assert s.pass_hat(3) == pytest.approx((0.4 + 1.0 + 0.0) / 3)
+    assert s.pass_hat(1) == pytest.approx(s.mean)
+    assert s.pass_hat(5) == pytest.approx(1 / 3)  # share of cases that passed every run
+
+
+def test_pass_hat_rejects_k_out_of_range() -> None:
+    s = summarize_repeats(_runs({"a": [True, False]}))
+    for k in (0, 3):
+        with pytest.raises(ValueError, match="between 1 and 2"):
+            s.pass_hat(k)
+
+
+@given(st.lists(st.lists(st.booleans(), min_size=4, max_size=4), min_size=1, max_size=8))
+def test_pass_hat_equals_the_all_pass_share_over_every_subset_of_runs(
+    table: list[list[bool]],
+) -> None:
+    # pass^k is the chance k runs drawn without replacement all pass: averaging the
+    # all-pass indicator over every k-subset of the 4 runs must give the same number.
+    s = summarize_repeats(_runs({f"c{i}": row for i, row in enumerate(table)}))
+    for k in range(1, 5):
+        subsets = list(itertools.combinations(range(4), k))
+        brute = sum(all(row[j] for j in subset) for row in table for subset in subsets) / (
+            len(table) * len(subsets)
+        )
+        assert s.pass_hat(k) == pytest.approx(brute)
+        if k > 1:
+            assert s.pass_hat(k) <= s.pass_hat(k - 1) + 1e-12
+
+
+def test_pass_hat_of_a_summary_with_no_cases_is_zero() -> None:
+    s = RepeatSummary(runs=2, cases=0, pass_rates=(), flaky=())
+    assert s.pass_hat(1) == 0.0

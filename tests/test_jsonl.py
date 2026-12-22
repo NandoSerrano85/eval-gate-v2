@@ -78,6 +78,12 @@ def test_load_calibration(tmp_path: Path) -> None:
     assert [i.human_label for i in items] == ["pass", "fail"]
 
 
+def test_load_calibration_keeps_label_provenance(tmp_path: Path) -> None:
+    marked = {**GOOD_ITEM, "id": "x2", "labeled_by": "ai-unreviewed"}
+    items = load_calibration(_write(tmp_path / "p.jsonl", GOOD_ITEM, marked))
+    assert [item.labeled_by for item in items] == [None, "ai-unreviewed"]
+
+
 def test_load_calibration_rejects_bad_files(tmp_path: Path) -> None:
     with pytest.raises(DataError, match="'pass' or 'fail'"):
         load_calibration(_write(tmp_path / "a.jsonl", {**GOOD_ITEM, "human_label": "maybe"}))

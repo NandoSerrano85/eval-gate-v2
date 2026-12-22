@@ -11,14 +11,15 @@ src/evalgate/
     graders.py       intent match, order-number match
     taxonomy.py      failure categories and breakdowns                 (v2)
     cost.py          prices, cost per prediction, cost summaries       (v2)
-    repeats.py       repeated runs, flakiness, majority vote           (v2)
+    repeats.py       repeated runs, flakiness, majority vote, pass^k   (v2)
     verify.py        regrade and re-run comparison                     (v2)
     hybrid.py        code checks first, judge second                   (v2)
-    bias.py          verbosity probe, self-preference check            (v2)
+    golden_diff.py   golden cases removed, relabeled or edited vs base (v2)
+    bias.py          judge probes, self-preference check               (v2)
     rubric.py        configurable judge: combine, fit, grouped CV, licence (0.3)
-    stats.py         Wilson interval, exact McNemar, Cohen's kappa
+    stats.py         Wilson interval, exact McNemar, sign-flip, kappa
     gate.py          GatePolicy, paired comparison, the decision
-    calibration.py   judge-human agreement, position-swap check
+    calibration.py   judge-human agreement, TPR/TNR, position swap
   ports.py           TaskSystem and Judge protocols, FatalSystemError
   app.py             use cases: run_eval, run_verify, run_calibration
   adapters/
@@ -28,7 +29,8 @@ src/evalgate/
     simulated.py     seeded fault injection for demos and tests          (v2)
     heuristic_judge.py  code checks for three rubric criteria
     standin_judge.py    keyword stand-in for the open-ended criteria     (v2)
-    manifest.py      run manifests with SHA-256 hashes                   (v2)
+    manifest.py      run manifests: hashes, git commit, model ids        (v2)
+    cache.py         content-hash cache of predictions and verdicts      (v2)
     rubric.py        rubric files, criterion scorers, RubricJudge,
                      saved calibrations with SHA-256 checks              (0.3)
     jsonl.py         file loading and saving, with validation
@@ -55,13 +57,17 @@ src/evalgate/
 
 **One verdict per case, by majority vote.** With repeats, the paired test needs one outcome per case. A case passes when it passed in more than half of its runs, and a tie fails, so noise is never rounded up. The record kept for a case is a real one from a run that agrees with the majority, so reports never show a prediction the system did not make. Crashes and cost are counted over every run, not the vote.
 
+**Flakiness is compared at equal repeats, never against a fixed share.** A case that passes with probability p looks flaky in k runs with probability 1 - p^k - (1 - p)^k, so the flaky share of an unchanged system grows with k. A fixed limit would block more the more carefully a system is measured. The gate therefore refuses runs with different repeat counts and blocks only when more cases became flaky than became stable against the baseline, by the exact McNemar test. The absolute share is reported as a note. There is no fixed-size limit on the rise as there is on the pass-rate drop (`max_drop`): flakiness exists only in a stochastic system, so a raw rise is always partly noise, and in simulation a 10-point limit falsely blocked an unchanged system several times as often as the test alone.
+
+**The report states the gate's blind spot.** Each paired comparison prints the approximate smallest drop the test detects with 80% power, from the observed share of discordant cases (floored at 10%). It changes no decision; it keeps "not significant" from being read as "no change".
+
 **Cost is computed at run time and stored.** Adapters report what they can observe (calls, tokens). `run_eval` measures latency for model calls and prices tokens from `evalgate.toml`. Storing the dollar figure on each row means two runs made under different prices are still compared on what they cost when they ran. A model with no price stops the run, because a cost reported as zero is worse than no report.
 
 **Latency is recorded only for model calls.** Offline systems get 0 so their results stay byte-for-byte reproducible, which the determinism and replay tests rely on.
 
 **Timeouts are per call, with abandoned threads.** Each call gets its full budget from its own start. A hung call is left running in a daemon thread and its answer discarded; the alternative, a pool that waits, lets one hung call time out every case queued behind it (a test covers this).
 
-**Verification has two halves.** Regrading catches an edited file; re-running a seeded sample catches a file the current code no longer produces. Neither catches both. The manifest's golden-set hash catches a result measured on a different set of cases.
+**Verification has two halves.** Regrading catches an edited file; re-running a seeded sample catches a file the current code no longer produces. Neither catches both. The manifest's golden-set hash catches a result measured on a different set of cases, in `verify` against the current file and in `gate` between the two runs. The manifest also records the git commit and the model ids that answered, so a result can be traced to the code and model snapshot that produced it.
 
 **A judge is fitted, held out, and licensed before it may block.** The rubric judge's threshold and weights are fitted to minimize a stated cost of mistakes, quality is measured on grouped held-out folds, and the calibration file is bound to the rubric file by its SHA-256. Details and reasons are in `JUDGES.md`.
 

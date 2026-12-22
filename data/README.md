@@ -41,18 +41,20 @@ Tie-breaks, each of which has a case in the set:
 - No threads, signatures, attachments, other languages, or emails with two order numbers.
 - No adversarial cases (an email that tries to instruct the model).
 
-## `calibration.jsonl`: 30 labeled reply drafts
+## `calibration.jsonl`: 54 labeled reply drafts
 
-One JSON object per line: `id`, `pair`, `email`, `draft`, `human_label` (`pass` or `fail`). The drafts come in 15 pairs. Each pair answers the same email from the golden set and holds one passing and one failing draft, so the pairwise position-swap check has a known right answer.
+One JSON object per line: `id`, `pair`, `email`, `draft`, `human_label` (`pass` or `fail`), and an optional `labeled_by`. The drafts come in 27 pairs. Each pair answers the same email from the golden set and holds one passing and one failing draft, so the pairwise position-swap check has a known right answer.
 
 Labels follow `prompts/rubric.md`. Each failing draft was written to break one criterion:
 
 | Criterion broken | Drafts |
 |---|---|
-| Does not answer what was asked | c02a, c07a, c09b, c14a |
+| Does not answer what was asked | c02a, c07a, c09b, c14a, c16b, c18b, c22b, c25b |
 | Order number missing, wrong or invented | c05a, c08b, c13b |
-| Promise before review | c01b, c04a, c10a, c15a |
-| No concrete next step | c06b, c11b, c12a |
-| Blames the customer | c03b |
+| Promise before review | c01b, c04a, c10a, c15a, c20b, c23b, c26b, c27b |
+| No concrete next step | c06b, c11b, c12a, c21b |
+| Blames the customer | c03b, c17b, c19b, c24b |
 
-The labels were assigned by the same person who wrote the drafts and the stand-in judge. Treat the calibration result as a test that the pipeline works. Before quoting a judge-human agreement figure anywhere, have a second person label the drafts without seeing these labels.
+The failing drafts in pairs c16 to c27 all pass every code check, so only a judge can catch them; they were written to measure the judge's true-negative rate on the drafts it actually sees.
+
+Pairs c01 to c15 were labeled by the same person who wrote the drafts and the stand-in judge. Pairs c16 to c27 were written and labeled by an AI assistant and carry `"labeled_by": "ai-unreviewed"`; the calibration report marks its rates provisional and shows the human-labeled rates beside them until a person has checked those labels and removed the field. Treat the calibration result as a test that the pipeline works. Before quoting a judge-human agreement figure anywhere, have a second person label the drafts without seeing these labels.

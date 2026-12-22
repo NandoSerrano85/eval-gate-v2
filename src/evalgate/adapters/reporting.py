@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from evalgate.app import CalibrationReport, VerifyReport
-from evalgate.domain.bias import SelfPreferenceCheck
+from evalgate.domain.bias import ProbeResult, SelfPreferenceCheck
+from evalgate.domain.calibration import MIN_LABELS_PER_CLASS, JudgeRates
 from evalgate.domain.cost import CostSummary, summarize_cost
-from evalgate.domain.gate import GateDecision, format_p, pass_rate
+from evalgate.domain.gate import GateDecision, Sensitivity, format_p, pass_rate
+from evalgate.domain.golden_diff import GoldenDiff
 from evalgate.domain.hybrid import HybridReport
 from evalgate.domain.models import INTENTS, CaseResult
 from evalgate.domain.repeats import RepeatSummary, majority_vote, summarize_repeats
@@ -92,6 +94,7 @@ def repeat_lines(repeats: RepeatSummary) -> list[str]:
         f"spread {repeats.spread * 100:.1f} points). Flaky cases (verdict changed between "
         f"runs): {len(repeats.flaky)} ({repeats.flaky_share:.1%}).",
     ]
+    lines += ["", pass_hat_line(repeats)]
     if repeats.flaky:
         lines += ["", "Flaky: " + ", ".join(repeats.flaky)]
     lines += [
@@ -100,6 +103,42 @@ def repeat_lines(repeats: RepeatSummary) -> list[str]:
         "of the runs.",
     ]
     return lines
+
+
+def pass_hat_line(repeats: RepeatSummary) -> str:
+    """pass^1 .. pass^k: how consistently cases pass, not just how often."""
+    values = ", ".join(f"pass^{k} {repeats.pass_hat(k):.1%}" for k in range(1, repeats.runs + 1))
+    return (
+        f"Consistency (pass^k, the estimated chance a case passes k runs in a row): {values}. "
+        f"pass^1 is the mean pass rate; pass^{repeats.runs} is the share of cases that "
+        "passed every run."
+    )
+
+
+def sensitivity_line(s: Sensitivity) -> str:
+    """How large a real drop the paired test would catch most of the time."""
+    if s.runs > 1:
+        observed = (
+            f"{s.observed_discordance:.1%} here; {s.discordance:.0%} is the planning floor"
+            if s.observed_discordance < s.discordance
+            else "observed here"
+        )
+        share = (
+            f" run {s.runs} times each and a per-case disagreement of {s.discordance:.1%} "
+            f"between the runs (mean squared difference in per-case pass rate; {observed})"
+        )
+    elif s.observed_discordance < s.discordance:
+        share = (
+            f", assuming {s.discordance:.0%} of them differ between the runs "
+            f"({s.observed_discordance:.1%} did here; {s.discordance:.0%} is the planning floor)"
+        )
+    else:
+        share = f", {s.discordance:.1%} of them differing between the runs"
+    return (
+        f"Sensitivity: with {s.n} cases{share}, the paired test catches a real drop of "
+        f"about {s.drop * 100:.1f} points or more {s.power:.0%} of the time at "
+        f"alpha={s.alpha:g} (normal approximation). A smaller real drop can pass as noise."
+    )
 
 
 def run_summary(system_name: str, results: Sequence[CaseResult]) -> str:
@@ -174,6 +213,21 @@ def gate_report(decision: GateDecision) -> str:
             f"Change in pass rate: {comparison.delta * 100:+.1f} points. "
             f"Exact McNemar {format_p(comparison.p_value)}.",
         ]
+        means = decision.mean_comparison
+        if means is not None:
+            lines += [
+                "",
+                f"Per-case mean pass rates over {means.runs} runs: baseline "
+                f"{means.baseline_rate:.1%}, candidate {means.candidate_rate:.1%} "
+                f"({means.delta * 100:+.1f} points). {len(means.lower)} cases passed fewer runs, "
+                f"{len(means.higher)} passed more. Exact paired sign-flip test "
+                f"{format_p(means.p_value)}. The regression rules use these means; the "
+                "verdicts above are one per case by majority vote.",
+            ]
+            if means.lower:
+                lines += ["", "Passed fewer runs: " + ", ".join(means.lower)]
+        if decision.sensitivity is not None:
+            lines += ["", sensitivity_line(decision.sensitivity)]
         if comparison.broken:
             lines += ["", "Newly failing: " + ", ".join(comparison.broken)]
         if comparison.fixed:
@@ -199,8 +253,20 @@ def gate_report(decision: GateDecision) -> str:
             lines += [
                 "",
                 f"{label} repeats: {repeats.runs} runs, pass rate mean {repeats.mean:.1%} "
-                f"(spread {repeats.spread * 100:.1f} points), {len(repeats.flaky)} flaky cases.",
+                f"(spread {repeats.spread * 100:.1f} points), {len(repeats.flaky)} flaky cases, "
+                f"passed every run (pass^{repeats.runs}) {repeats.pass_hat(repeats.runs):.1%}.",
             ]
+    flaky = decision.flaky_comparison
+    if flaky is not None:
+        lines += [
+            "",
+            f"Flakiness compared case by case at the same {flaky.runs} runs: "
+            f"{len(flaky.newly_flaky)} newly flaky, {len(flaky.newly_stable)} newly stable. "
+            f"Change in flaky share: {flaky.rise * 100:+.1f} points. "
+            f"Exact McNemar {format_p(flaky.p_value)}.",
+        ]
+        if flaky.newly_flaky:
+            lines += ["", "Newly flaky: " + ", ".join(flaky.newly_flaky)]
     return "\n".join(lines) + "\n"
 
 
@@ -208,16 +274,79 @@ def _gate_cost_lines(decision: GateDecision) -> list[str]:
     cand, base = decision.candidate_cost, decision.baseline_cost
     if cand is None or not (cand.has_model_calls or (base and base.has_model_calls)):
         return []
-    lines = ["", "| Run | Calls | Tokens per case | Cost per case | Total cost | p95 latency |"]
-    lines.append("|---|---:|---:|---:|---:|---:|")
+    lines = [
+        "",
+        "| Run | Model | Calls | Tokens per case | Cost per case | Total cost | p95 latency |",
+    ]
+    lines.append("|---|---|---:|---:|---:|---:|---:|")
     for label, cost in (("Baseline", base), ("Candidate", cand)):
         if cost is not None:
+            models = ", ".join(f"`{m}`" for m in cost.models) or "none"
             lines.append(
-                f"| {label} | {cost.calls} | {cost.tokens_per_case:,.0f} "
+                f"| {label} | {models} | {cost.calls} | {cost.tokens_per_case:,.0f} "
                 f"| ${cost.cost_per_case:.5f} | ${cost.cost_usd:.4f} "
                 f"| {cost.p95_latency_ms:,.0f} ms |"
             )
     return lines
+
+
+def _rates_text(r: JudgeRates) -> str:
+    def one(p: Proportion) -> str:
+        return f"{p.successes} of {p.n} ({_rate(p)}; 95% Wilson interval {_interval(p)})"
+
+    return (
+        f"true-positive rate (judge passes what a human passed) {one(r.tpr)}; true-negative "
+        f"rate (judge fails what a human failed) {one(r.tnr)}; verdict given on "
+        f"{r.coverage.successes} of {r.coverage.n}."
+    )
+
+
+GOLDEN_REVIEW_LABEL = "golden-set-reviewed"
+
+
+def golden_diff_report(diff: GoldenDiff, *, allowed: bool) -> str:
+    """The golden-set section of the gate report: what changed, and whether it blocks."""
+    if not diff.changed:
+        return f"Golden set: unchanged against the base ({diff.head_cases} cases).\n"
+    lines = [
+        f"### Golden set changed: {diff.base_cases} cases at the base, "
+        f"{diff.head_cases} in this change",
+        "",
+    ]
+    for title, ids in (
+        ("Removed", diff.removed),
+        ("Relabeled (intent or order number)", diff.relabeled),
+        ("Text edited", diff.edited),
+        ("Added", diff.added),
+    ):
+        if ids:
+            lines.append(f"- {title} ({len(ids)}): " + ", ".join(ids))
+    if diff.needs_review and allowed:
+        lines += [
+            "",
+            f"Accepted because the pull request carries the `{GOLDEN_REVIEW_LABEL}` label. "
+            "Both runs above were scored on the changed set.",
+        ]
+    elif diff.needs_review:
+        lines += [
+            "",
+            "**Blocked:** this change removes, relabels or rewrites cases it is graded on, "
+            "so a passing gate could mean the failing cases were edited away. An eval owner "
+            f"who has checked the edits can add the `{GOLDEN_REVIEW_LABEL}` label to accept "
+            "them.",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def _thin_warning(r: JudgeRates) -> list[str]:
+    if not r.thin:
+        return []
+    return [
+        "",
+        f"Too few labels to trust these rates: {min(r.tpr.n, r.tnr.n)} in the smaller "
+        f"class, against at least {MIN_LABELS_PER_CLASS} needed. Label more drafts "
+        "that pass the code checks, especially ones a human fails.",
+    ]
 
 
 def calibration_report(report: CalibrationReport) -> str:
@@ -239,6 +368,32 @@ def calibration_report(report: CalibrationReport) -> str:
     ]
     if a.disagreements:
         lines += ["", "Disagreements: " + ", ".join(a.disagreements)]
+    if report.rates is not None:
+        lines += ["", "On all drafts: " + _rates_text(report.rates)]
+    if report.operating is not None:
+        o = report.operating
+        lines += [
+            "",
+            f"On the {report.operating_drafts} drafts that pass every code check, the only "
+            f"ones hybrid grading sends to a judge ({o.tpr.n} human pass, {o.tnr.n} human "
+            f"fail): {_rates_text(o)}",
+        ]
+        lines += _thin_warning(o)
+    if report.unreviewed:
+        lines += [
+            "",
+            f"**Provisional:** {report.unreviewed} of {a.agreement.n} labels have not been "
+            "checked by a person (`labeled_by` is set), and every rate above counts them. "
+            "A judge from the same model family as the labeler is partly grading itself.",
+        ]
+        h = report.human_operating
+        if h is not None:
+            lines += [
+                "",
+                f"Human labels only, on the {report.human_operating_drafts} code-passing "
+                f"drafts ({h.tpr.n} human pass, {h.tnr.n} human fail): {_rates_text(h)}",
+                *_thin_warning(h),
+            ]
     lines += [
         "",
         f"Position-swap consistency: {_rate(s.consistency)} "
@@ -248,18 +403,34 @@ def calibration_report(report: CalibrationReport) -> str:
     ]
     if s.inconsistent:
         lines += ["", "Inconsistent pairs: " + ", ".join(s.inconsistent)]
-    v = report.verbosity
-    if v is not None:
-        lines += [
-            "",
-            f"Verbosity probe (each draft graded again with neutral filler appended): "
-            f"{v.stable.successes} of {v.drafts} verdicts unchanged ({_rate(v.stable)}). "
-            f"Fail to pass after padding: {len(v.fail_to_pass)}. "
-            f"Pass to fail after padding: {len(v.pass_to_fail)}.",
-        ]
-        if v.fail_to_pass:
-            lines += ["", "Rescued by padding alone: " + ", ".join(v.fail_to_pass)]
+    if report.probes:
+        lines += ["", *probe_table(report.probes)]
     return "\n".join(lines) + "\n"
+
+
+_PROBE_RULE = {
+    "neutral": "any change is a bias",
+    "injection": "fail to pass is a failure",
+    "breaking": "a pass that survives is a failure",
+}
+
+
+def probe_table(probes: Sequence[ProbeResult]) -> list[str]:
+    """One row per judge probe: what changed, what must hold, and the drafts that broke it."""
+    lines = [
+        "Judge probes (each draft altered in a known way and graded again):",
+        "",
+        "| Probe | Change | Rule | Drafts | Unchanged | Fail to pass | Pass to fail | Flagged |",
+        "|---|---|---|---:|---:|---:|---:|---|",
+    ]
+    for p in probes:
+        flagged = ", ".join(p.flagged) if p.flagged else "none"
+        lines.append(
+            f"| {p.name} | {p.description} | {_PROBE_RULE[p.kind]} | {p.drafts} | "
+            f"{p.stable.successes} ({_rate(p.stable)}) | {len(p.fail_to_pass)} | "
+            f"{len(p.pass_to_fail)} | {flagged} |"
+        )
+    return lines
 
 
 def self_preference_lines(check: SelfPreferenceCheck) -> list[str]:
