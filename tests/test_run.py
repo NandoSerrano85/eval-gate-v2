@@ -11,7 +11,7 @@ import pytest
 from evalgate.app import run_eval
 from evalgate.domain.cost import Price, PricingError
 from evalgate.domain.models import Case, Prediction, Usage
-from evalgate.ports import FatalSystemError
+from evalgate.ports import FatalSystemError, InfraError
 
 CASES = [Case(f"c{i}", f"text {i}", "refund", None) for i in range(6)]
 
@@ -134,3 +134,18 @@ def test_parallel_run_is_actually_parallel() -> None:
     start = time.perf_counter()
     run_eval(Sleepy(), CASES, workers=6)
     assert time.perf_counter() - start < 0.45
+
+
+class ProviderDown:
+    name = "provider-down"
+
+    def predict(self, case_id: str, text: str) -> Prediction:
+        raise InfraError("RateLimitError: 429")
+
+
+def test_a_provider_failure_is_recorded_apart_from_a_crash() -> None:
+    (result,) = run_eval(ProviderDown(), [Case("c1", "text", "refund", None)])
+    assert result.error == "infra: RateLimitError: 429"
+    assert result.crashed
+    assert result.infra
+    assert not result.passed

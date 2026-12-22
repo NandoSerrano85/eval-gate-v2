@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from evalgate.adapters.heuristic_judge import HeuristicJudge
+from evalgate.adapters.jsonl import load_calibration
+from evalgate.adapters.standin_judge import StandInJudge
 from evalgate.app import CalibrationError, run_calibration
 from evalgate.domain.calibration import (
     MIN_LABELS_PER_CLASS,
@@ -163,3 +168,23 @@ def test_unreviewed_labels_are_kept_apart_from_human_ones() -> None:
     assert (report.human_operating.tpr.n, report.human_operating.tnr.n) == (2, 2)
     plain = run_calibration(FirstPositionJudge(), _items(), code_checks=everything_passes)
     assert (plain.unreviewed, plain.human_operating) == (0, None)
+
+
+def test_parallel_calibration_matches_a_serial_one(root: Path) -> None:
+    items = load_calibration(root / "data/calibration.jsonl")
+    judge = StandInJudge()
+    checks = HeuristicJudge().criteria
+    serial = run_calibration(judge, items, code_checks=checks)
+    assert run_calibration(judge, items, code_checks=checks, workers=4) == serial
+    with pytest.raises(ValueError, match="workers"):
+        run_calibration(judge, items, workers=0)
+
+
+def test_probes_run_only_on_drafts_that_pass_the_code_checks(root: Path) -> None:
+    items = load_calibration(root / "data/calibration.jsonl")
+    checks = HeuristicJudge().criteria
+    report = run_calibration(StandInJudge(), items, code_checks=checks)
+    padding = next(p for p in report.probes if p.name == "padding")
+    assert padding.drafts == report.operating_drafts < len(items)
+    everything = run_calibration(StandInJudge(), items)
+    assert next(p for p in everything.probes if p.name == "padding").drafts == len(items)

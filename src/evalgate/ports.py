@@ -21,6 +21,16 @@ class FatalSystemError(RuntimeError):
     """
 
 
+class InfraError(RuntimeError):
+    """The provider failed, not the system: a rate limit, a dropped connection, a 5xx
+    that outlasted the client's retries, or a reply cut off at ``max_tokens``.
+
+    The run records it as ``infra:`` on that case. It still scores as a failed case,
+    but the gate treats a run with too many of them as invalid (exit 2) rather than as
+    a regression (exit 1), so an outage is never mistaken for a worse system.
+    """
+
+
 class TaskSystem(Protocol):
     """The system under test."""
 

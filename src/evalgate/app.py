@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from typing import TypeVar
 
 from evalgate.domain.bias import ProbeResult, run_probes
 from evalgate.domain.calibration import (
@@ -25,9 +26,24 @@ from evalgate.domain.cost import Price, price_usage
 from evalgate.domain.graders import grade_case
 from evalgate.domain.models import CalibrationItem, Case, CaseResult, Prediction, Verdict, Winner
 from evalgate.domain.verify import RegradeReport, RerunReport, compare_rerun, regrade
-from evalgate.ports import FatalSystemError, Judge, TaskSystem
+from evalgate.ports import FatalSystemError, InfraError, Judge, TaskSystem
 
 Clock = Callable[[], float]
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+def _in_parallel(call: Callable[[_T], _R], args: Sequence[_T], workers: int) -> list[_R]:
+    """``[call(a) for a in args]``, on up to ``workers`` threads, in input order.
+
+    The first call runs alone: a model API compiles a new output schema on its first
+    request, and paying that once beats paying it on every thread at the same time.
+    """
+    if workers == 1 or len(args) < 2:
+        return [call(a) for a in args]
+    first = call(args[0])
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="evalgate") as pool:
+        return [first, *pool.map(call, args[1:])]
 
 
 def _call(system: TaskSystem, case: Case, clock: Clock) -> tuple[Prediction, float]:
@@ -37,6 +53,8 @@ def _call(system: TaskSystem, case: Case, clock: Clock) -> tuple[Prediction, flo
         prediction = system.predict(case.id, case.text)
     except FatalSystemError:
         raise
+    except InfraError as exc:
+        prediction = Prediction(intent=None, order_number=None, error=f"infra: {exc}")
     except Exception as exc:
         prediction = Prediction(
             intent=None, order_number=None, error=f"crash: {type(exc).__name__}: {exc}"
@@ -80,7 +98,8 @@ def run_eval(
     and so on, whatever ``workers`` is.
 
     - An exception from ``predict`` other than ``FatalSystemError`` is recorded as a
-      ``crash:`` error and the case fails. It is never skipped.
+      ``crash:`` error (``infra:`` for an ``InfraError``) and the case fails. It is
+      never skipped.
     - With ``timeout_s``, a case with no answer within ``timeout_s`` of its own start is
       recorded as ``timeout:`` and fails, and the cases behind it are not held up.
       (The thread is not killed; Python cannot stop a thread. Its late answer is
@@ -244,6 +263,7 @@ def run_calibration(
     *,
     with_probes: bool = True,
     code_checks: Callable[[str, str], Mapping[str, bool]] | None = None,
+    workers: int = 1,
 ) -> CalibrationReport:
     """Grade every draft, compare each pair in both orders, and run the judge probes.
 
@@ -253,18 +273,33 @@ def run_calibration(
     With ``code_checks``, the judge's true-positive and true-negative rates are also
     reported on the drafts that pass every check, the judge's operating distribution in
     hybrid grading. Drafts that fail a code check never reach the judge there, so
-    counting them flatters it. No extra judge calls are made.
+    counting them flatters it, and the probes run on those drafts only: a bias on a
+    draft the judge never sees cannot change a hybrid verdict.
+
+    ``workers`` judge calls run at once; results are the same as with one.
 
     Raises:
         CalibrationError: if any pair does not hold exactly two drafts.
+        ValueError: if ``workers`` is below 1.
     """
-    verdicts: list[Verdict] = [judge.grade(item.email, item.draft) for item in items]
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+
+    def grade(pair: tuple[str, str]) -> Verdict:
+        return judge.grade(*pair)
+
+    def grade_many(pairs: Sequence[tuple[str, str]]) -> list[Verdict]:
+        return _in_parallel(grade, pairs, workers)
+
+    verdicts = grade_many([(item.email, item.draft) for item in items])
     agreement = judge_agreement(
         [item.id for item in items], [item.human_label for item in items], verdicts
     )
     rates = judge_rates([item.human_label for item in items], verdicts)
     operating: JudgeRates | None = None
     human_operating: JudgeRates | None = None
+    probe_items: Sequence[CalibrationItem] = items
+    probe_verdicts: Sequence[Verdict] = verdicts
     seen = human_seen = 0
     unreviewed = sum(item.labeled_by is not None for item in items)
     if code_checks is not None:
@@ -275,6 +310,8 @@ def run_calibration(
         ]
         seen = len(kept)
         operating = judge_rates([i.human_label for i, _ in kept], [v for _, v in kept])
+        probe_items = [i for i, _ in kept]
+        probe_verdicts = [v for _, v in kept]
         if unreviewed:
             human = [(i, v) for i, v in kept if i.labeled_by is None]
             human_seen = len(human)
@@ -288,17 +325,24 @@ def run_calibration(
         raise CalibrationError(f"pairs without exactly two drafts: {bad}")
 
     pair_ids = sorted(pairs)
-    original: list[Winner] = []
-    swapped: list[Winner] = []
-    for pair_id in pair_ids:
-        a, b = pairs[pair_id]
-        original.append(judge.compare(a.email, a.draft, b.draft))
-        swapped.append(judge.compare(a.email, b.draft, a.draft))
+
+    def compare(args: tuple[str, str, str]) -> Winner:
+        return judge.compare(*args)
+
+    orders = [
+        (pairs[p][0].email, first.draft, second.draft)
+        for p in pair_ids
+        for first, second in ((pairs[p][0], pairs[p][1]), (pairs[p][1], pairs[p][0]))
+    ]
+    winners = _in_parallel(compare, orders, workers)
+    probes: tuple[ProbeResult, ...] = ()
+    if with_probes and probe_items:
+        probes = run_probes(judge.grade, probe_items, probe_verdicts, grade_many=grade_many)
     return CalibrationReport(
         judge_name=judge.name,
         agreement=agreement,
-        swap=position_swap(pair_ids, original, swapped),
-        probes=run_probes(judge.grade, items, verdicts) if with_probes else (),
+        swap=position_swap(pair_ids, winners[0::2], winners[1::2]),
+        probes=probes,
         rates=rates,
         operating=operating,
         operating_drafts=seen,

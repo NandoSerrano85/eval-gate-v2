@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import json
+import sys
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from evalgate.cli import EXIT_BLOCKED, EXIT_ERROR, EXIT_OK, load_pricing, main
+from evalgate.adapters.anthropic_llm import DEFAULT_MODEL
+from evalgate.adapters.jsonl import load_results, save_results
+from evalgate.cli import (
+    CLIENT_TIMEOUT_S,
+    EXIT_BLOCKED,
+    EXIT_ERROR,
+    EXIT_OK,
+    load_pricing,
+    main,
+)
+from evalgate.ports import InfraError
 
 
 @pytest.fixture
@@ -320,3 +334,68 @@ def test_judge_provenance_names_the_prompts_for_a_model_judge(in_repo: Path) -> 
     assert "Judge model: `m-1`" in text
     assert "`judge_grade.md`" in text
     assert "`judge_compare.md`" in text
+
+
+def test_gate_exits_2_when_the_provider_failed_too_often(in_repo: Path, tmp_path: Path) -> None:
+    baseline = _run(tmp_path, "base")
+    rows = load_results(baseline)
+    down = [
+        replace(r, intent_ok=False, predicted_intent=None, error="infra: APIConnectionError: x")
+        if i < 4
+        else r
+        for i, r in enumerate(rows)
+    ]
+    candidate = tmp_path / "down.jsonl"
+    save_results(candidate, down)
+    report = tmp_path / "gate.md"
+    args = ["gate", "--candidate", str(candidate), "--baseline", str(baseline)]
+    assert main([*args, "--report", str(report)]) == EXIT_ERROR
+    text = report.read_text()
+    assert "## Eval gate: INVALID RUN" in text
+    assert "the provider failed on 4 of 60 candidate case runs" in text
+
+
+def test_calibrate_in_parallel_prints_the_same_report(
+    in_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["calibrate", "--judge", "standin"]) == EXIT_OK
+    serial = capsys.readouterr().out
+    assert main(["calibrate", "--judge", "standin", "--workers", "4"]) == EXIT_OK
+    assert capsys.readouterr().out == serial
+    assert "| boilerplate |" in serial
+
+
+def test_a_provider_failure_during_calibration_exits_2(
+    in_repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from evalgate.adapters.standin_judge import StandInJudge
+
+    def down(self: Any, email: str, draft: str) -> str:
+        raise InfraError("RateLimitError: 429")
+
+    monkeypatch.setattr(StandInJudge, "grade", down)
+    assert main(["calibrate", "--judge", "standin"]) == EXIT_ERROR
+    assert "run invalid, the provider failed: RateLimitError" in capsys.readouterr().err
+
+
+def test_the_api_client_is_built_with_a_short_timeout(
+    in_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[dict[str, Any]] = []
+
+    def anthropic_client(**kwargs: Any) -> Any:
+        built.append(kwargs)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=anthropic_client))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-not-a-key")
+    with pytest.raises(RuntimeError, match="stop here"):
+        main(["run", "--system", "anthropic", "--out", str(tmp_path / "x.jsonl")])
+    assert built == [{"timeout": CLIENT_TIMEOUT_S}]
+    assert CLIENT_TIMEOUT_S <= 120
+
+
+def test_the_default_online_model_has_a_price(root: Path) -> None:
+    """Without a row the first online run stops as unpriced."""
+    price = load_pricing(root / "evalgate.toml")[DEFAULT_MODEL]
+    assert 0 < price.input_per_mtok < price.output_per_mtok

@@ -25,11 +25,19 @@ max_cost_increase = 0.25
 max_cost_per_case = 0.0
 
 # Prices in US dollars per million tokens, keyed by the model id an adapter reports.
+# Add a row for every model you call: a run that calls a model with no price stops
+# rather than reporting its cost as zero.
 #
-# PLACEHOLDERS. These numbers are made up for the offline demo so the cost columns have
-# something to multiply. They are NOT the provider's prices. Before an online run, replace
-# them with the prices on your own account, and add a row for every model you call: a run
-# that calls a model with no price stops rather than reporting its cost as zero.
+# Anthropic's published list price for the default online model, as of 2026-12-10, for
+# prompts up to 100K tokens (every prompt here is far below that). Check it against your
+# own account's rates before trusting a cost figure; discounts and later changes are
+# not reflected.
+[pricing."claude-haiku-5-5"]
+input_per_mtok = 0.10
+output_per_mtok = 0.50
+
+# PLACEHOLDERS. These two are made up for the offline demo so the cost columns have
+# something to multiply. They are NOT any provider's prices.
 [pricing."demo-small"]
 input_per_mtok = 1.00
 output_per_mtok = 5.00

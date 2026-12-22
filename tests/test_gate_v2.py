@@ -29,6 +29,35 @@ def test_crashes_above_the_limit_block() -> None:
     assert "2 of 20 case runs crashed" in decision.reasons[0]
 
 
+def _infra(result: CaseResult) -> CaseResult:
+    return replace(
+        result, intent_ok=False, predicted_intent=None, error="infra: RateLimitError: 429"
+    )
+
+
+def test_provider_failures_above_the_crash_limit_make_the_run_invalid() -> None:
+    run = make_run([True] * 18)
+    run += [_infra(make_result("c900")), _infra(make_result("c901"))]
+    decision = decide(run, None, POLICY)
+    assert not decision.passed
+    assert decision.invalid
+    assert "the provider failed on 2 of 20 candidate case runs" in decision.invalid[0]
+
+
+def test_provider_failures_in_the_baseline_also_invalidate_the_run() -> None:
+    candidate = make_run([True] * 20)
+    baseline = [*candidate[:18], *(_infra(r) for r in candidate[18:])]
+    decision = decide(candidate, baseline, POLICY)
+    assert "baseline case runs" in decision.invalid[0]
+
+
+def test_a_few_provider_failures_only_warn_like_crashes() -> None:
+    run = [*make_run([True] * 39), _infra(make_result("c900"))]
+    decision = decide(run, None, POLICY)
+    assert (decision.passed, decision.invalid) == (True, ())
+    assert decision.candidate.successes == 39
+
+
 def test_a_few_crashes_warn_and_still_count_as_failures() -> None:
     run = [*make_run([True] * 39), _crash(make_result("c900"))]
     decision = decide(run, None, POLICY)

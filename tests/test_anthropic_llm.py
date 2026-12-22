@@ -12,7 +12,8 @@ from typing import Any
 
 import pytest
 
-from evalgate.adapters.anthropic_llm import AnthropicJudge, AnthropicSystem
+from evalgate.adapters.anthropic_llm import AnthropicJudge, AnthropicRater, AnthropicSystem
+from evalgate.ports import InfraError
 
 
 class FakeMessages:
@@ -206,3 +207,74 @@ def test_other_transport_errors_propagate_as_themselves() -> None:
     system = AnthropicSystem(FakeClient(TimeoutError("slow")), "p")
     with pytest.raises(TimeoutError):
         system.predict("g1", "x")
+
+
+class StoppedMessages:
+    """Replies with valid JSON but a given stop reason."""
+
+    def __init__(self, stop_reason: str, reply: dict[str, Any]) -> None:
+        self.stop_reason = stop_reason
+        self.reply = reply
+
+    def create(self, **kwargs: Any) -> Any:
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=json.dumps(self.reply))],
+            stop_reason=self.stop_reason,
+            usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+        )
+
+
+CLASSIFIED = {"intent": "refund", "order_number": "48213"}
+GRADED = {"reasoning": "", "verdict": "pass"}
+
+
+@pytest.mark.parametrize("stop", ["max_tokens", "schema_enforcement_failed"])
+def test_a_cut_off_reply_is_a_provider_failure_not_an_answer(stop: str) -> None:
+    system = AnthropicSystem(SimpleNamespace(messages=StoppedMessages(stop, CLASSIFIED)), "p")
+    with pytest.raises(InfraError, match=stop):
+        system.predict("g1", "text")
+    judge = AnthropicJudge(SimpleNamespace(messages=StoppedMessages(stop, GRADED)), "g", "c")
+    with pytest.raises(InfraError):
+        judge.grade("e", "d")
+    rater = AnthropicRater(SimpleNamespace(messages=StoppedMessages(stop, {"rating": 5})))
+    with pytest.raises(InfraError):
+        rater.rate("q", "e", "d")
+
+
+def test_a_refusal_is_the_models_answer_and_scores_as_unusable() -> None:
+    system = AnthropicSystem(SimpleNamespace(messages=StoppedMessages("refusal", CLASSIFIED)), "p")
+    prediction = system.predict("g1", "text")
+    assert (prediction.intent, prediction.error) == (None, "the model refused")
+    assert prediction.usage.output_tokens == 5
+    judge = AnthropicJudge(SimpleNamespace(messages=StoppedMessages("refusal", GRADED)), "g", "c")
+    assert judge.grade("e", "d") == "unknown"
+
+
+def test_a_complete_reply_is_read_as_usual() -> None:
+    system = AnthropicSystem(SimpleNamespace(messages=StoppedMessages("end_turn", CLASSIFIED)), "p")
+    assert system.predict("g1", "text").intent == "refund"
+
+
+class RateLimitError(Exception):
+    pass
+
+
+class BadRequestError(Exception):
+    status_code = 400
+
+
+class ServerError(Exception):
+    status_code = 503
+
+
+@pytest.mark.parametrize("error", [RateLimitError("slow down"), ServerError("overloaded")])
+def test_rate_limits_and_server_errors_are_provider_failures(error: Exception) -> None:
+    system = AnthropicSystem(FakeClient(error), "p")
+    with pytest.raises(InfraError, match=type(error).__name__):
+        system.predict("g1", "text")
+
+
+def test_a_bad_request_is_not_blamed_on_the_provider() -> None:
+    system = AnthropicSystem(FakeClient(BadRequestError("bad field")), "p")
+    with pytest.raises(BadRequestError):
+        system.predict("g1", "text")

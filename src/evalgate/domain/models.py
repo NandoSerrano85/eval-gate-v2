@@ -13,9 +13,13 @@ INTENTS: tuple[str, ...] = (
     "other",
 )
 
-# Errors with these prefixes mean the system did not answer at all (an infrastructure
-# failure), as opposed to answering wrongly. They still score zero.
-CRASH_PREFIXES: tuple[str, ...] = ("crash:", "timeout:")
+# Errors with these prefixes mean the system did not answer at all, as opposed to
+# answering wrongly. They still score zero.
+# - ``crash:``: the system raised. - ``timeout:``: it did not answer in time.
+# - ``infra:``: the provider failed (rate limit, connection, 5xx, truncated reply); a
+#   run with too many of these is invalid rather than worse.
+INFRA_PREFIX = "infra:"
+CRASH_PREFIXES: tuple[str, ...] = ("crash:", "timeout:", INFRA_PREFIX)
 
 Verdict = Literal["pass", "fail", "unknown"]
 Winner = Literal["first", "second", "tie"]
@@ -93,6 +97,11 @@ class CaseResult:
     def crashed(self) -> bool:
         """The system raised, timed out, or returned no usable output for this case."""
         return self.error is not None and self.error.startswith(CRASH_PREFIXES)
+
+    @property
+    def infra(self) -> bool:
+        """The provider failed on this case run, so it says nothing about the system."""
+        return self.error is not None and self.error.startswith(INFRA_PREFIX)
 
     @property
     def passed(self) -> bool:

@@ -26,7 +26,8 @@ Run `make check` before every commit. All of it must pass.
    changing code, data, rubrics or policy: `make readme`, then re-read the prose around
    any block whose numbers moved.
 2. **Label what is not real.** Data is SYNTHETIC; `adapters/simulated.py` output is
-   SIMULATED; prices in `evalgate.toml` are PLACEHOLDERS; stand-in judges are stand-ins.
+   SIMULATED; the demo prices in `evalgate.toml` are PLACEHOLDERS (the `claude-haiku-5-5`
+   row is a dated list price, not a measured bill); stand-in judges are stand-ins.
    Keep those labels in reports, charts and prose. Never describe a stand-in result as a
    model result. The Anthropic adapters have not been run against the live API.
 3. **A calibration describes one exact rubric file.** Editing `judges/*.toml` changes its
@@ -41,7 +42,7 @@ Run `make check` before every commit. All of it must pass.
 
 - `src/evalgate/domain/`: pure logic, standard library only, no I/O, no clock. The one
   exception: `domain/hybrid.py` imports the `Judge` port type.
-- `src/evalgate/ports.py`: `TaskSystem`, `Judge`, `FatalSystemError`.
+- `src/evalgate/ports.py`: `TaskSystem`, `Judge`, `FatalSystemError`, `InfraError`.
 - `src/evalgate/app.py`: use cases (`run_eval`, `run_verify`, `run_calibration`).
 - `src/evalgate/adapters/`: everything that touches files, models, regexes or charts.
 - `src/evalgate/cli.py`: the composition root and the only place adapters are wired.
@@ -53,7 +54,8 @@ New code check for rubrics: add `(email, draft) -> bool` to `CHECKS` in
 `adapters/rubric.py`, test it, and document it in `docs/JUDGES.md` section 5.1.
 
 New system under test: implement `TaskSystem` (see README "Plugging in your own system"),
-report `Usage`, raise `FatalSystemError` only for errors that would fail every call.
+report `Usage`, raise `FatalSystemError` only for errors that would fail every call and
+`InfraError` for provider failures (rate limits, connection, 5xx, truncated replies).
 
 ## Style
 

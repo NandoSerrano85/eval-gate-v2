@@ -5,9 +5,17 @@ Both adapters request JSON constrained by a schema (``output_config.format`` wit
 shape, not that an intent the model returns is one the task defines.
 
 Authentication, permission and unknown-model errors are raised as ``FatalSystemError``:
-a wrong API key should stop the run, not be recorded as sixty failed cases. Any other
-transport error (a timeout, a 500, a rate limit that outlasted the client's retries)
-propagates as itself, and the run records it as a crash on that case.
+a wrong API key should stop the run, not be recorded as sixty failed cases. A failure
+of the provider rather than the model (a rate limit, a dropped connection or timeout,
+a 5xx that outlasted the client's retries) is raised as ``InfraError``, and so is a
+reply cut off at ``max_tokens`` or stopped because it could not match the schema:
+the run records those as ``infra:`` and the gate calls a run with too many of them
+invalid, so an outage or a too-small token budget never reads as a worse system. A
+refusal is the model's own answer and is scored like any unusable output. Any other
+error (a 400 from a malformed request) propagates as itself and is recorded as a crash.
+
+``max_tokens`` leaves room for the thinking Claude Haiku 5.5 does by default, which
+counts against it; only the tokens actually produced are billed.
 
 Every call reports its token usage, including calls whose output was unusable, because
 a malformed answer still costs money.
@@ -30,7 +38,7 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 from evalgate.domain.models import INTENTS, Prediction, Usage, Verdict, Winner
-from evalgate.ports import FatalSystemError
+from evalgate.ports import FatalSystemError, InfraError
 
 DEFAULT_MODEL = "claude-haiku-5-5"
 
@@ -88,6 +96,29 @@ FATAL_ERRORS: frozenset[str] = frozenset(
     {"AuthenticationError", "PermissionDeniedError", "NotFoundError"}
 )
 
+# Errors that mean the provider, not the model, failed this call. A status of 429 or
+# 5xx counts too, whatever the class is called.
+INFRA_ERRORS: frozenset[str] = frozenset(
+    {
+        "RateLimitError",
+        "APIConnectionError",
+        "APITimeoutError",
+        "InternalServerError",
+        "OverloadedError",
+        "ServiceUnavailableError",
+    }
+)
+
+# Stop reasons after which the text is not a complete answer to the request.
+INCOMPLETE_STOPS: frozenset[str] = frozenset({"max_tokens", "schema_enforcement_failed"})
+
+
+def _is_infra(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    return type(exc).__name__ in INFRA_ERRORS or (
+        isinstance(status, int) and (status == 429 or status >= 500)
+    )
+
 
 def _usage_of(response: Any, model: str) -> Usage:
     raw = getattr(response, "usage", None)
@@ -119,8 +150,15 @@ def _structured_call(
     except Exception as exc:
         if type(exc).__name__ in FATAL_ERRORS:
             raise FatalSystemError(f"{type(exc).__name__}: {exc}") from exc
+        if _is_infra(exc):
+            raise InfraError(f"{type(exc).__name__}: {exc}") from exc
         raise
     usage = _usage_of(response, model)
+    stop = getattr(response, "stop_reason", None)
+    if stop in INCOMPLETE_STOPS:
+        raise InfraError(f"reply stopped at {stop} (max_tokens={max_tokens})")
+    if stop == "refusal":
+        raise MalformedOutputError("the model refused", usage)
     text = next(
         (block.text for block in response.content if getattr(block, "type", None) == "text"),
         None,
@@ -155,7 +193,7 @@ class AnthropicSystem:
                 system=self._prompt,
                 user=f"<email>\n{text}\n</email>",
                 schema=_CLASSIFY_SCHEMA,
-                max_tokens=200,
+                max_tokens=2000,
             )
         except MalformedOutputError as exc:
             return Prediction(intent=None, order_number=None, error=str(exc), usage=exc.usage)
@@ -234,7 +272,7 @@ class AnthropicJudge:
                 system=self._grade_prompt,
                 user=_tagged(self._nonce(), email=email, draft=draft),
                 schema=_GRADE_SCHEMA,
-                max_tokens=600,
+                max_tokens=4000,
             )
         except MalformedOutputError as exc:
             self._add(exc.usage)
@@ -256,7 +294,7 @@ class AnthropicJudge:
                 system=self._compare_prompt,
                 user=_tagged(self._nonce(), email=email, first_draft=first, second_draft=second),
                 schema=_COMPARE_SCHEMA,
-                max_tokens=600,
+                max_tokens=4000,
             )
         except MalformedOutputError as exc:
             self._add(exc.usage)
@@ -318,7 +356,7 @@ class AnthropicRater:
                     f"<email>\n{email}\n</email>\n<draft>\n{draft}\n</draft>"
                 ),
                 schema=_RATE_SCHEMA,
-                max_tokens=400,
+                max_tokens=4000,
             )
         except MalformedOutputError as exc:
             self._add(exc.usage)
