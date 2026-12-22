@@ -102,10 +102,16 @@ class CaseResult:
 
 @dataclass(frozen=True, slots=True)
 class CalibrationItem:
-    """One reply draft with a human pass/fail label, used to calibrate a judge."""
+    """One reply draft with a pass/fail label, used to calibrate a judge.
+
+    ``labeled_by`` is ``None`` for a label a person assigned. Any other value marks a
+    label no person has checked yet (``"ai-unreviewed"``), which the calibration report
+    keeps apart from the human ones.
+    """
 
     id: str
     pair: str
     email: str
     draft: str
     human_label: Literal["pass", "fail"]
+    labeled_by: str | None = None

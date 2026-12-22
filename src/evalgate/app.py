@@ -226,6 +226,12 @@ class CalibrationReport:
     # sends to a judge, and so the ones its rates must be measured on.
     operating: JudgeRates | None = None
     operating_drafts: int = 0
+    # Labels no person has checked (``labeled_by`` set), and the operating rates on the
+    # human labels alone. A judge validated on labels from its own model family is
+    # partly grading itself, so the human-only figure is the one to trust.
+    unreviewed: int = 0
+    human_operating: JudgeRates | None = None
+    human_operating_drafts: int = 0
 
 
 class CalibrationError(ValueError):
@@ -258,15 +264,21 @@ def run_calibration(
     )
     rates = judge_rates([item.human_label for item in items], verdicts)
     operating: JudgeRates | None = None
-    seen = 0
+    human_operating: JudgeRates | None = None
+    seen = human_seen = 0
+    unreviewed = sum(item.labeled_by is not None for item in items)
     if code_checks is not None:
         kept = [
-            (item.human_label, verdict)
+            (item, verdict)
             for item, verdict in zip(items, verdicts, strict=True)
             if all(code_checks(item.email, item.draft).values())
         ]
         seen = len(kept)
-        operating = judge_rates([h for h, _ in kept], [v for _, v in kept])
+        operating = judge_rates([i.human_label for i, _ in kept], [v for _, v in kept])
+        if unreviewed:
+            human = [(i, v) for i, v in kept if i.labeled_by is None]
+            human_seen = len(human)
+            human_operating = judge_rates([i.human_label for i, _ in human], [v for _, v in human])
 
     pairs: dict[str, list[CalibrationItem]] = {}
     for item in items:
@@ -290,4 +302,7 @@ def run_calibration(
         rates=rates,
         operating=operating,
         operating_drafts=seen,
+        unreviewed=unreviewed,
+        human_operating=human_operating,
+        human_operating_drafts=human_seen,
     )

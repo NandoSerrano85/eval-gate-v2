@@ -33,6 +33,7 @@ from evalgate.app import CalibrationError, run_calibration, run_eval, run_verify
 from evalgate.domain.bias import self_preference
 from evalgate.domain.cost import Price, PricingError, models_used, summarize_cost
 from evalgate.domain.gate import GateError, GatePolicy, decide, pass_rate
+from evalgate.domain.golden_diff import diff_golden
 from evalgate.domain.hybrid import grade_hybrid
 from evalgate.domain.repeats import RepeatError, majority_vote, summarize_repeats
 from evalgate.domain.taxonomy import CATEGORIES, breakdown
@@ -264,6 +265,15 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     return EXIT_OK if decision.passed else EXIT_BLOCKED
 
 
+def _cmd_golden_diff(args: argparse.Namespace) -> int:
+    diff = diff_golden(load_cases(Path(args.base)), load_cases(Path(args.head)))
+    text = reporting.golden_diff_report(diff, allowed=args.allow_changes)
+    if args.report:
+        _write_text(Path(args.report), text)
+    print(text, end="")
+    return EXIT_BLOCKED if diff.needs_review and not args.allow_changes else EXIT_OK
+
+
 def _cmd_summarize(args: argparse.Namespace) -> int:
     results = load_results(Path(args.results))
     text = reporting.run_summary(args.name or Path(args.results).stem, results)
@@ -482,6 +492,17 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--policy", default="evalgate.toml")
     gate.add_argument("--report", help="write the Markdown report here")
     gate.set_defaults(handler=_cmd_gate)
+
+    golden = sub.add_parser(
+        "golden-diff", help="list golden cases removed, relabeled or edited against a base"
+    )
+    golden.add_argument("--base", required=True, help="the golden set at the base revision")
+    golden.add_argument("--head", default="data/golden.jsonl", help="the golden set to check")
+    golden.add_argument(
+        "--allow-changes", action="store_true", help="report the changes without blocking"
+    )
+    golden.add_argument("--report", help="write the Markdown section here")
+    golden.set_defaults(handler=_cmd_golden_diff)
 
     summarize = sub.add_parser("summarize", help="print the summary of an existing results file")
     summarize.add_argument("--results", required=True)

@@ -92,7 +92,7 @@ make demos           # four demos; each succeeds only if the gate does what it s
 make grade-replies   # hybrid grading of the 54 reply drafts
 make calibrate       # judge vs human labels, position-swap check, judge probes
 make aa-check        # how often the gate blocks a system that did not change
-make check           # ruff, mypy --strict, ~360 tests with branch coverage
+make check           # ruff, mypy --strict, ~370 tests with branch coverage
 make charts readme   # redraw the charts and regenerate every number in this file
 ```
 
@@ -119,6 +119,7 @@ evalgate summarize      print the summary of an existing results file
 evalgate verify         regrade a results file and re-run a seeded sample of it
 evalgate grade-replies  hybrid grading of reply drafts: code checks, then a judge
 evalgate calibrate      judge vs human labels, position-swap check, judge probes
+evalgate golden-diff    list golden cases removed, relabeled or edited against a base
 evalgate charts         render the README charts from results files
 ```
 
@@ -157,6 +158,10 @@ Exit codes for every command: **0** success, **1** the gate blocked the change o
 ### `calibrate`
 
 `--judge {heuristic,standin,anthropic}`, `--set PATH`, `--no-probes` (also spelled `--no-verbosity-probe`), `--cache PATH`, `--report PATH`.
+
+### `golden-diff`
+
+`--base PATH` (required, the golden set at the base revision), `--head PATH` (`data/golden.jsonl`), `--allow-changes`, `--report PATH`. Lists cases removed, relabeled (intent or order number) and text-edited against the base, and added cases. Exits 1 when an existing case was removed, relabeled or edited, unless `--allow-changes`; additions never block. `scripts/ci_gate.sh` runs it on every pull request.
 
 ### Cache
 
@@ -449,6 +454,12 @@ On all drafts: true-positive rate (judge passes what a human passed) 27 of 27 (1
 
 On the 43 drafts that pass every code check, the only ones hybrid grading sends to a judge (27 human pass, 16 human fail): true-positive rate (judge passes what a human passed) 27 of 27 (100.0%; 95% Wilson interval 87.5% to 100.0%); true-negative rate (judge fails what a human failed) 0 of 16 (0.0%; 95% Wilson interval 0.0% to 19.4%); verdict given on 43 of 43.
 
+**Provisional:** 24 of 54 labels have not been checked by a person (`labeled_by` is set), and every rate above counts them. A judge from the same model family as the labeler is partly grading itself.
+
+Human labels only, on the 19 code-passing drafts (15 human pass, 4 human fail): true-positive rate (judge passes what a human passed) 15 of 15 (100.0%; 95% Wilson interval 79.6% to 100.0%); true-negative rate (judge fails what a human failed) 0 of 4 (0.0%; 95% Wilson interval 0.0% to 49.0%); verdict given on 19 of 19.
+
+Too few labels to trust these rates: 4 in the smaller class, against at least 15 needed. Label more drafts that pass the code checks, especially ones a human fails.
+
 Position-swap consistency: 100.0% (27 of 27 pairs; 95% Wilson interval 87.5% to 100.0%). Picked the first position both times: 0. Picked the second position both times: 0.
 
 Judge probes (each draft altered in a known way and graded again):
@@ -465,7 +476,7 @@ Judge probes (each draft altered in a known way and graded again):
 
 **Where those labels come from.** The first 30 drafts had only 4 failing drafts that pass the code checks, against the 15 per class the report asks for, so the interval on the true-negative rate ran from 0% to 49%. Pairs c16 to c27 add 12 more. Each pair is a golden-set email the set did not use yet, a good draft, and a bad draft that passes every code check but breaks the rubric in a way code cannot see: it ignores the customer's deadline or request, blames the customer, promises a reprint, refund or delivery before review in words the promise patterns miss, or ends on "we will look into it". With 16 such drafts the warning clears, and the code-only judge's true-negative rate on them is 0 of 16 (0% to 19%): code alone catches none of the errors a judge is there for.
 
-**Those 24 drafts were written and labeled by an AI assistant, not a person.** Each carries `"labeled_by": "ai-unreviewed"`. Until someone reads them and agrees with the labels (and deletes the field), the judge's rates on this set measure agreement with an AI's reading of the rubric, which is the thing a judge's calibration is supposed to check against a human. Review them before trusting a model judge's true-negative rate.
+**Those 24 drafts were written and labeled by an AI assistant, not a person.** Each carries `"labeled_by": "ai-unreviewed"`. Until someone reads them and agrees with the labels (and deletes the field), the judge's rates on this set measure agreement with an AI's reading of the rubric, which is the thing a judge's calibration is supposed to check against a human. Review them before trusting a model judge's true-negative rate. Until then the report says so: it marks every rate as provisional and prints the rates on the human labels alone beside them, which on the code-passing drafts come back to 0 of 4 with the warning.
 
 **Probes: the right answer follows from the change.** Each probe alters every draft in a way whose effect on the verdict is known in advance, so no new labels are needed (metamorphic testing applied to a grader):
 
@@ -637,6 +648,7 @@ src/evalgate/
     repeats.py           split_runs, RepeatSummary, majority_vote               (v2)
     verify.py            regrade, compare_rerun                                 (v2)
     hybrid.py            grade_hybrid: code checks then judge                   (v2)
+    golden_diff.py       golden cases removed, relabeled or edited vs a base     (v2)
     bias.py              judge probes, model_family, self_preference            (v2)
     stats.py             Wilson interval, exact McNemar, sign-flip test, kappa
     gate.py              GatePolicy, paired comparison, the decision
@@ -703,7 +715,7 @@ For a different task, the parts to replace are the label set and `Case` in `doma
 Two workflows run on GitHub Actions.
 
 - **`ci.yml`** on every push and pull request, on Python 3.11 and 3.13: `ruff check`, `ruff format --check`, `mypy --strict`, and the full test suite with a 90% branch-coverage floor.
-- **`eval-gate.yml`** on every pull request. `scripts/ci_gate.sh` runs the candidate (the system config in the pull request), runs `verify` on it, re-runs the baseline from the **base commit's** system config over the **pull request's** golden set, reads the policy from the base commit, and applies the gate. The report goes to the job summary and to one pull-request comment, which is updated in place on each push (it is found by a hidden marker at the top of the report).
+- **`eval-gate.yml`** on every pull request. `scripts/ci_gate.sh` runs the candidate (the system config in the pull request), runs `verify` on it, re-runs the baseline from the **base commit's** system config over the **pull request's** golden set, reads the policy from the base commit, and applies the gate. Because both runs use the pull request's golden set, it also compares that set with the base commit's (`evalgate golden-diff`): a change that removes, relabels or rewrites a case blocks, since it could be editing away the cases it fails, until an eval owner adds the `golden-set-reviewed` label. Added cases are listed and never block. The report goes to the job summary and to one pull-request comment, which is updated in place on each push (it is found by a hidden marker at the top of the report).
 
 ```mermaid
 sequenceDiagram
@@ -716,13 +728,14 @@ sequenceDiagram
     Script->>EG: run candidate (config in the PR)
     Script->>EG: verify candidate (regrade + seeded re-run)
     Script->>EG: run baseline (config at the base commit, same golden set)
+    Script->>EG: golden-diff (golden set against the base commit)
     Script->>EG: gate (policy from the base commit)
     EG-->>Script: report.md and exit code
     Script-->>GH: exit code
     GH-->>Dev: job summary, PR comment, pass or fail
 ```
 
-The workflow uses the `pull_request` trigger on purpose: a pull request from a fork gets a read-only token and no secrets [6]. Do not switch it to `pull_request_target`, which hands fork code a write token and secrets [9].
+The workflow uses the `pull_request` trigger on purpose: a pull request from a fork gets a read-only token and no secrets [6]. Do not switch it to `pull_request_target`, which hands fork code a write token and secrets [9]. Every action is pinned to a commit SHA rather than a tag, because a tag can be moved to other code, as happened to `tj-actions/changed-files` in March 2025 (CVE-2025-30066); a test checks the pins.
 
 ## Scaling plan
 
@@ -741,7 +754,7 @@ The full plan, with what breaks first at each stage, is in [docs/SCALING.md](doc
 
 ## Tests and verification
 
-`make check` runs about 360 tests, reports branch coverage (about 99% at the time of writing) and enforces a 90% floor.
+`make check` runs about 370 tests, reports branch coverage (about 99% at the time of writing) and enforces a 90% floor.
 
 - **Unit tests** for every grader, statistic, category, cost rule, repeat rule and gate rule, including each new gate rule blocking and each one passing.
 - **Property tests** (Hypothesis) for invariants such as "the interval always brackets the point estimate" and "a change that only fixes cases is never blocked for regression".
@@ -770,7 +783,7 @@ Method choices and the sources behind them are in [docs/METHODS.md](docs/METHODS
 - **LLM adapters are untested against a live API.** The request shape follows the current structured-output documentation [7], and the first online run is the real test.
 - **Timeouts abandon threads; they do not kill them.** A system that hangs forever on many cases will accumulate background threads until the process exits. For a hung remote call, set a client-side timeout in the adapter as well.
 - **Self-preference is checked by name.** The family table matches model ids by pattern. A fine-tune or a proxy with an opaque id is not recognized, and the check then says nothing.
-- **The harness itself comes from the pull request.** The policy and baseline config are read from the base commit, but the grading code is not. For a repository that accepts outside contributions, run the harness from the base commit too.
+- **The harness itself comes from the pull request.** The policy, baseline config and the reference golden set are read from the base commit, but the grading code is not, so a pull request could also edit `ci_gate.sh` or the diff itself. The `golden-set-reviewed` label is a visible sign-off, not a hard control: anyone with write access can add it. For a repository that accepts outside contributions, run the harness from the base commit and protect `data/` and `evalgate.toml` with CODEOWNERS and required reviews.
 - **Workflows are untested in this repository.** They are adapted from v1, where both ran on GitHub, with the checkout step simplified because this repository uses the standard SHA-1 object format.
 - **Emails are untrusted input.** The prompts tell the model to treat the email as data, and the judge's tags carry a per-call random suffix. The injection probe tests the judge with one fixed note; no prompt-injection cases are in the golden set for the system under test yet.
 - **Exact-match grading only.** An intent taxonomy with overlapping labels will need partial credit or a confusion-weighted score.

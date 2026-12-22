@@ -14,6 +14,7 @@ src/evalgate/
     repeats.py       repeated runs, flakiness, majority vote, pass^k   (v2)
     verify.py        regrade and re-run comparison                     (v2)
     hybrid.py        code checks first, judge second                   (v2)
+    golden_diff.py   golden cases removed, relabeled or edited vs base (v2)
     bias.py          judge probes, self-preference check               (v2)
     stats.py         Wilson interval, exact McNemar, sign-flip, kappa
     gate.py          GatePolicy, paired comparison, the decision
