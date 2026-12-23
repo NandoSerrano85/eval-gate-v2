@@ -7,12 +7,13 @@ import pytest
 from evalgate.adapters.heuristic_judge import HeuristicJudge
 from evalgate.adapters.jsonl import load_calibration
 from evalgate.adapters.standin_judge import StandInJudge
-from evalgate.app import CalibrationError, run_calibration
+from evalgate.app import CalibrationError, run_calibration, run_retest
 from evalgate.domain.calibration import (
     MIN_LABELS_PER_CLASS,
     judge_agreement,
     judge_rates,
     position_swap,
+    retest,
 )
 from evalgate.domain.models import CalibrationItem, Verdict, Winner
 
@@ -188,3 +189,43 @@ def test_probes_run_only_on_drafts_that_pass_the_code_checks(root: Path) -> None
     assert padding.drafts == report.operating_drafts < len(items)
     everything = run_calibration(StandInJudge(), items)
     assert next(p for p in everything.probes if p.name == "padding").drafts == len(items)
+
+
+def test_retest_lists_drafts_whose_verdict_changed() -> None:
+    report = retest(["a", "b", "c"], [["pass", "fail", "pass"], ["pass", "pass", "pass"]])
+    assert report.unstable == ("b",)
+    assert (report.share.successes, report.share.n, report.times) == (1, 3, 2)
+
+
+def test_retest_rejects_one_grading_or_ragged_gradings() -> None:
+    with pytest.raises(ValueError, match="at least 2"):
+        retest(["a"], [["pass"]])
+    with pytest.raises(ValueError, match="every draft"):
+        retest(["a", "b"], [["pass", "pass"], ["pass"]])
+
+
+class Coin:
+    """A judge that alternates its verdict on every call, like an unstable model."""
+
+    name = "coin"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def grade(self, email: str, draft: str) -> Verdict:
+        self.calls += 1
+        return "pass" if self.calls % 2 else "fail"
+
+    def compare(self, email: str, first: str, second: str) -> Winner:
+        return "tie"
+
+
+def test_run_retest_grades_every_draft_afresh_each_time() -> None:
+    judge = Coin()
+    report = run_retest(judge, _items()[:3], times=2)
+    assert judge.calls == 6
+    assert report.unstable == tuple(item.id for item in _items()[:3])
+    with pytest.raises(ValueError, match="times"):
+        run_retest(judge, _items(), times=1)
+    with pytest.raises(ValueError, match="workers"):
+        run_retest(judge, _items(), workers=0)

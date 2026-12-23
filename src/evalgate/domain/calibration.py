@@ -165,3 +165,35 @@ def position_swap(
         second_both=second_both,
         inconsistent=tuple(inconsistent),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class Retest:
+    """How often a judge changes its verdict when it grades the same draft again.
+
+    ``unstable`` lists the drafts whose verdicts were not all the same across ``times``
+    gradings; ``share`` is their share of all drafts. A cache hides this noise for good,
+    so it can only be measured with every call made afresh.
+    """
+
+    times: int
+    unstable: tuple[str, ...]
+    share: Proportion
+
+
+def retest(ids: Sequence[str], verdicts: Sequence[Sequence[Verdict]]) -> Retest:
+    """Count drafts whose verdicts differ across repeated gradings.
+
+    ``verdicts[k]`` holds the k-th grading of every draft, in ``ids`` order.
+
+    Raises:
+        ValueError: with fewer than two gradings, or gradings of the wrong length.
+    """
+    if len(verdicts) < 2:
+        raise ValueError(f"a retest needs at least 2 gradings, got {len(verdicts)}")
+    if any(len(grading) != len(ids) for grading in verdicts):
+        raise ValueError("every grading must cover every draft")
+    unstable = tuple(
+        draft for i, draft in enumerate(ids) if len({grading[i] for grading in verdicts}) > 1
+    )
+    return Retest(times=len(verdicts), unstable=unstable, share=proportion(len(unstable), len(ids)))

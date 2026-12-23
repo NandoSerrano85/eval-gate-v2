@@ -18,9 +18,11 @@ from evalgate.domain.calibration import (
     Agreement,
     JudgeRates,
     PositionSwap,
+    Retest,
     judge_agreement,
     judge_rates,
     position_swap,
+    retest,
 )
 from evalgate.domain.cost import Price, price_usage
 from evalgate.domain.graders import grade_case
@@ -350,3 +352,24 @@ def run_calibration(
         human_operating=human_operating,
         human_operating_drafts=human_seen,
     )
+
+
+def run_retest(
+    judge: Judge, items: Sequence[CalibrationItem], *, times: int = 3, workers: int = 1
+) -> Retest:
+    """Grade every draft ``times`` times and count the drafts whose verdict changed.
+
+    Pass a judge without a cache: a cached judge returns its first answer every time,
+    so the retest would always report zero.
+
+    Raises:
+        ValueError: if ``times`` < 2 or ``workers`` < 1.
+    """
+    if times < 2:
+        raise ValueError(f"times must be >= 2, got {times}")
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+    pairs = [(item.email, item.draft) for item in items] * times
+    flat = _in_parallel(lambda pair: judge.grade(*pair), pairs, workers)
+    n = len(items)
+    return retest([item.id for item in items], [flat[k * n : (k + 1) * n] for k in range(times)])

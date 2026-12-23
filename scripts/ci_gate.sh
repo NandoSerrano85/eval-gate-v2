@@ -59,6 +59,31 @@ if [ -f "$out/golden.md" ] && [ -f "$out/report.md" ]; then
   cat "$out/golden.md" >>"$out/report.md"
 fi
 
+# Two facts the verdict cannot show by itself go right under its heading. A re-run of a
+# sampling system is another draw, so re-running a red check until it passes is optional
+# stopping. And the grading code comes from the pull request, so a change to it means
+# this verdict was produced by the change's own grader.
+notes=()
+attempt="${GITHUB_RUN_ATTEMPT:-1}"
+if [ "$attempt" -gt 1 ]; then
+  notes+=("- **Run attempt $attempt.** This check was re-run. With a system that samples, each re-run is another draw, so a pass on a later attempt is weaker evidence than a pass on the first.")
+fi
+harness=(src/evalgate scripts/ci_gate.sh prompts judges pyproject.toml)
+changed_files=$(git diff --name-only "$base_ref" -- "${harness[@]}" 2>/dev/null || true)
+if [ -n "$changed_files" ]; then
+  count=$(printf '%s\n' "$changed_files" | wc -l | tr -d ' ')
+  changed=$(printf '%s\n' "$changed_files" | head -n 8 | paste -sd, - | sed 's/,/, /g')
+  if [ "$count" -gt 8 ]; then changed="$changed and $((count - 8)) more"; fi
+  notes+=("- **Harness changed in this change:** $changed. This verdict was produced by the change's own grading code; review those files before trusting it.")
+fi
+if [ "${#notes[@]}" -gt 0 ] && [ -f "$out/report.md" ]; then
+  {
+    head -n 2 "$out/report.md"
+    printf '\n%s\n' "${notes[@]}"
+    tail -n +3 "$out/report.md"
+  } >"$out/report.tmp" && mv "$out/report.tmp" "$out/report.md"
+fi
+
 # An error anywhere wins over a block, and a block anywhere wins over a pass.
 if [ "$gate_status" -ge 2 ] || [ "$golden_status" -ge 2 ]; then
   exit 2

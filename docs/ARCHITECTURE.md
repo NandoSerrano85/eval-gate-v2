@@ -19,9 +19,10 @@ src/evalgate/
     rubric.py        configurable judge: combine, fit, grouped CV, licence (0.3)
     stats.py         Wilson interval, exact McNemar, sign-flip, kappa
     gate.py          GatePolicy, paired comparison, the decision
-    calibration.py   judge-human agreement, TPR/TNR, position swap
+    calibration.py   judge-human agreement, TPR/TNR, position swap, retest
+    review.py        blind review: what to label, agreement, applying  (v2)
   ports.py           TaskSystem and Judge protocols, FatalSystemError, InfraError
-  app.py             use cases: run_eval, run_verify, run_calibration
+  app.py             use cases: run_eval, run_verify, run_calibration, run_retest
   adapters/
     rules.py         keyword-rule system, configured by systems/rules.toml
     anthropic_llm.py LLM system and LLM judge over the Messages API
@@ -31,6 +32,7 @@ src/evalgate/
     standin_judge.py    keyword stand-in for the open-ended criteria     (v2)
     manifest.py      run manifests: hashes, git commit, model ids        (v2)
     cache.py         content-hash cache of predictions and verdicts      (v2)
+    review_sheet.py  review sheets as CSV; writes reviewed labels back   (v2)
     rubric.py        rubric files, criterion scorers, RubricJudge,
                      saved calibrations with SHA-256 checks              (0.3)
     jsonl.py         file loading and saving, with validation

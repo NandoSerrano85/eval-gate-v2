@@ -9,6 +9,10 @@ Nothing changed between the groups, so every block is a false block. The share b
 is the false-block rate of the whole gate, all rules together, for this system at this
 number of repeats and this golden-set size.
 
+It also counts the blocks per rule. The floor (rule 1) and the drop limit (rule 2) carry
+no error rate of their own, so with a noisy system they are where false blocks come from;
+the per-rule counts say which threshold to look at before tuning any of them.
+
 Pairs share groups, so they are not independent: read the interval as a rough guide,
 and use more groups for a firmer figure. Run the system without ``--cache``, or every
 group replays the same answers and the check measures nothing.
@@ -40,6 +44,30 @@ class AAReport:
     arm_repeats: int
     blocked: tuple[tuple[int, int, tuple[str, ...]], ...]
     rate: Proportion
+    by_rule: dict[str, Proportion]
+
+
+# Each blocking reason the gate writes, matched to the rule it comes from (README rule
+# table). The first phrase found wins, so the specific phrases come first: rule 5's reason
+# also says "significant at alpha", and rule 6's also says "more than the allowed".
+RULES: tuple[tuple[str, str], ...] = (
+    ("invalid run", "the provider failed on"),
+    ("1 floor", "is below the floor"),
+    ("4 crashes", "crashed or timed out"),
+    ("5 flaky rise", "the flaky share rose"),
+    ("6 cost rise", "mean cost per case rose"),
+    ("7 cost ceiling", "is above the ceiling"),
+    ("2 drop limit", "more than the allowed"),
+    ("3 paired test", "significant at alpha"),
+)
+
+
+def rule_of(reason: str) -> str:
+    """The rule a blocking reason comes from, or ``other`` for one this table does not know."""
+    for label, phrase in RULES:
+        if phrase in reason:
+            return label
+    return "other"
 
 
 def groups_of(results: Sequence[CaseResult], arm_repeats: int) -> list[list[CaseResult]]:
@@ -78,12 +106,19 @@ def aa_check(results: Sequence[CaseResult], arm_repeats: int, policy: GatePolicy
             pairs += 1
             decision = decide(candidate, baseline, policy)
             if not decision.passed:
-                blocked.append((i, j, decision.reasons))
+                # An invalid run (the provider failed too often) is not a block, but it
+                # is not a pass either; it is listed with its reason rather than hidden.
+                blocked.append((i, j, decision.invalid + decision.reasons))
+    counts = {label: 0 for label, _ in sorted(RULES)}
+    for _, _, reasons in blocked:
+        for rule in {rule_of(reason) for reason in reasons}:
+            counts[rule] = counts.get(rule, 0) + 1
     return AAReport(
         groups=len(groups),
         arm_repeats=arm_repeats,
         blocked=tuple(blocked),
         rate=proportion(len(blocked), pairs),
+        by_rule={rule: proportion(count, pairs) for rule, count in counts.items()},
     )
 
 
@@ -98,6 +133,18 @@ def render(report: AAReport, results_name: str) -> str:
         f"Blocked: {r.successes} of {r.n} ({r.rate:.1%}; 95% Wilson interval {r.low:.1%} to "
         f"{r.high:.1%}, treating pairs as independent, which they are not).",
     ]
+    if report.blocked:
+        lines += ["", "| Rule | Pairs it blocked | 95% Wilson interval |", "|---|---:|---|"]
+        for rule, share in report.by_rule.items():
+            lines.append(
+                f"| {rule} | {share.successes} of {share.n} ({share.rate:.1%}) | "
+                f"{share.low:.1%} to {share.high:.1%} |"
+            )
+        lines += [
+            "",
+            "A pair blocked by two rules counts once under each. An invalid run is not a "
+            "block: the provider failed too often for the pair to say anything.",
+        ]
     for i, j, reasons in report.blocked:
         lines += ["", f"- Group {j} against group {i}: " + "; ".join(reasons)]
     return "\n".join(lines) + "\n"

@@ -278,3 +278,31 @@ def test_a_bad_request_is_not_blamed_on_the_provider() -> None:
     system = AnthropicSystem(FakeClient(BadRequestError("bad field")), "p")
     with pytest.raises(BadRequestError):
         system.predict("g1", "text")
+
+
+def test_the_model_default_effort_is_left_alone() -> None:
+    client = FakeClient({"intent": "refund", "order_number": None})
+    AnthropicSystem(client, "p").predict("g1", "text")
+    assert "effort" not in client.messages.calls[0]["output_config"]
+
+
+def test_an_effort_level_is_sent_and_named_on_every_adapter() -> None:
+    system_client = FakeClient({"intent": "refund", "order_number": None})
+    system = AnthropicSystem(system_client, "p", model="m", effort="low")
+    system.predict("g1", "text")
+    assert system_client.messages.calls[0]["output_config"]["effort"] == "low"
+    assert system.name == "anthropic:m@effort=low"
+    judge_client = FakeClient({"reasoning": "", "verdict": "pass", "winner": "first"})
+    judge = AnthropicJudge(judge_client, "g", "c", model="m", effort="high")
+    judge.grade("e", "d")
+    judge.compare("e", "a", "b")
+    assert [c["output_config"]["effort"] for c in judge_client.messages.calls] == ["high"] * 2
+    assert judge.name == "anthropic:m@effort=high"
+    rater_client = FakeClient({"reasoning": "", "rating": 4})
+    AnthropicRater(rater_client, effort="max").rate("q", "e", "d")
+    assert rater_client.messages.calls[0]["output_config"]["effort"] == "max"
+
+
+def test_an_unknown_effort_level_is_refused() -> None:
+    with pytest.raises(ValueError, match="effort must be one of"):
+        AnthropicSystem(FakeClient({}), "p", effort="extreme")

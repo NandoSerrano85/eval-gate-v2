@@ -4,7 +4,8 @@ BIN := .venv/bin
 SIM := --repeats 5 --simulate-flip-rate 0.08 --simulate-crash-rate 0.02 --seed 7
 
 .PHONY: setup eval calibrate judge grade-replies demo-blocked demo-cost demo-flaky demo-verify demos aa-check \
-	charts readme test lint check eval-online calibrate-online clean
+	charts readme test lint check eval-online calibrate-online aa-check-online \
+	judge-retest-online effort-ab holdout clean
 
 .venv/.installed: pyproject.toml
 	python3 -m venv .venv
@@ -99,6 +100,41 @@ calibrate-online: setup
 	$(BIN)/pip install --quiet -e ".[llm]"
 	$(BIN)/evalgate calibrate --judge anthropic --workers 4 --cache results/cache.sqlite \
 		--report results/calibration-online.md
+
+## A/A check on the live model, uncached: 21 runs split into 7 arms of 3 (the repeat count
+## eval-online uses), 42 pairs, about 1,260 calls. Read the per-rule table before tuning
+## min_pass_rate, max_drop or the repeat count.
+aa-check-online: setup
+	$(BIN)/pip install --quiet -e ".[llm]"
+	$(BIN)/evalgate run --system anthropic --repeats 21 --workers 4 --timeout-s 60 \
+		--out results/aa-online.jsonl >/dev/null
+	$(PY) scripts/aa_check.py --results results/aa-online.jsonl --arm-repeats 3
+
+## The judge's own flake rate: every draft graded 3 times, no cache (162 calls).
+judge-retest-online: setup
+	$(BIN)/pip install --quiet -e ".[llm]"
+	$(BIN)/evalgate judge-retest --judge anthropic --times 3 --workers 4 \
+		--report results/judge-retest.md
+
+## Effort A/B: the golden set and the judge calibration at low and at the model default.
+## Effort is part of the cache key, so the two never share answers.
+effort-ab: setup
+	$(BIN)/pip install --quiet -e ".[llm]"
+	for effort in low medium; do \
+		$(BIN)/evalgate run --system anthropic --effort $$effort --repeats 3 --workers 4 \
+			--timeout-s 60 --cache results/cache.sqlite --out results/effort-$$effort.jsonl \
+			--summary results/effort-$$effort.md >/dev/null || exit $$?; \
+		$(BIN)/evalgate calibrate --judge anthropic --effort $$effort --workers 4 --no-probes \
+			--cache results/cache.sqlite --report results/calibration-$$effort.md >/dev/null \
+			|| exit $$?; \
+	done
+	-$(BIN)/evalgate gate --baseline results/effort-medium.jsonl \
+		--candidate results/effort-low.jsonl --report results/effort-ab.md
+
+## Sealed holdout: real emails in data/private/holdout.jsonl, aggregate only.
+holdout: setup
+	$(BIN)/pip install --quiet -e ".[llm]"
+	$(BIN)/evalgate holdout --system anthropic --repeats 3 --workers 4 --timeout-s 60
 
 clean:
 	rm -rf results .pytest_cache .mypy_cache .ruff_cache .coverage htmlcov

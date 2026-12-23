@@ -62,7 +62,7 @@ def test_no_contact_details_in_data(root: Path) -> None:
     # The data is synthetic. This guards against real customer text being pasted in later.
     email_address = re.compile(r"[\w.+-]+@[\w-]+\.\w+")
     phone = re.compile(r"\(?\b\d{3}\)?[-. ]\d{3}[-. ]\d{4}\b")
-    for name in ("golden.jsonl", "calibration.jsonl"):
+    for name in ("golden.jsonl", "calibration.jsonl", "calibration_queue.jsonl"):
         text = (root / "data" / name).read_text()
         assert not email_address.search(text), name
         assert not phone.search(text), name
@@ -125,3 +125,39 @@ def test_workflow_actions_are_pinned_to_commits(root: Path) -> None:
             if "uses:" in line:
                 ref = line.split("uses:", 1)[1].split("#", 1)[0].strip()
                 assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", ref), (workflow.name, ref)
+
+
+def test_the_api_key_is_only_in_the_scheduled_workflow_on_main(root: Path) -> None:
+    """Anyone who can open a pull request can change the harness, so a workflow that runs
+    on one must never hold the key; the live run is scheduled on main instead."""
+    for workflow in (root / ".github/workflows").glob("*.yml"):
+        text = workflow.read_text()
+        triggers = set(re.findall(r"^  (\w+):", text.split("\npermissions:")[0], re.MULTILINE))
+        assert "pull_request_target" not in triggers, workflow.name
+        if "secrets." in text:
+            assert workflow.name == "live-eval.yml", workflow.name
+            assert triggers == {"schedule", "workflow_dispatch"}, triggers
+            assert "if: github.ref == 'refs/heads/main'" in text
+
+
+def test_the_review_queue_holds_whole_pairs_no_person_has_labeled(root: Path) -> None:
+    """Queued drafts count in no rate until a person labels them (review-score --apply)."""
+    queue = load_calibration(root / "data/calibration_queue.jsonl")
+    assert {item.labeled_by for item in queue} == {"ai-unreviewed"}
+    pairs = Counter(item.pair for item in queue)
+    assert set(pairs.values()) == {2}
+    for pair in pairs:
+        labels = sorted(item.human_label for item in queue if item.pair == pair)
+        assert labels == ["fail", "pass"], pair
+    golden = {case.text for case in load_cases(root / "data/golden.jsonl")}
+    in_set = {item.email for item in load_calibration(root / "data/calibration.jsonl")}
+    assert {item.email for item in queue} <= golden - in_set
+
+
+def test_every_queued_draft_passes_the_code_checks(root: Path) -> None:
+    """Only a judge can catch the failing ones: that is what they are there to measure."""
+    from evalgate.adapters.heuristic_judge import HeuristicJudge
+
+    checks = HeuristicJudge().criteria
+    for item in load_calibration(root / "data/calibration_queue.jsonl"):
+        assert all(checks(item.email, item.draft).values()), item.id

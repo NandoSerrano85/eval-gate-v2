@@ -93,8 +93,8 @@ make demos           # four demos; each succeeds only if the gate does what it s
 make grade-replies   # hybrid grading of the 54 reply drafts
 make calibrate       # judge vs human labels, position-swap check, judge probes
 make judge           # calibrate the configurable rubric judges (neither offline one is licensed)
-make aa-check        # how often the gate blocks a system that did not change
-make check           # ruff, mypy --strict, ~420 tests with branch coverage
+make aa-check        # how often the gate blocks a system that did not change, per rule
+make check           # ruff, mypy --strict, ~480 tests with branch coverage
 make charts readme   # redraw the charts and regenerate every number in this file
 ```
 
@@ -108,9 +108,15 @@ export ANTHROPIC_API_KEY=...    # never commit this
 # evalgate.toml carries the published list price for claude-haiku-5-5; check it against your account.
 make eval-online                # 3 repeats, 4 parallel calls, 60 s timeout per case
 make calibrate-online           # 4 parallel judge calls
+make aa-check-online            # the live model against itself: 21 runs, uncached (~1,260 calls)
+make judge-retest-online        # the judge's own flake rate: every draft graded 3 times, uncached
+make effort-ab                  # golden set and judge calibration at effort low and medium
+make holdout                    # real emails in data/private/holdout.jsonl, aggregate only
 ```
 
-The model defaults to `claude-haiku-5-5` and can be changed with `EVALGATE_MODEL` or `--model`. A run that calls a model with no price in `evalgate.toml` stops instead of reporting its cost as zero (`--allow-unpriced` overrides that). The API client gives up on an attempt after 60 seconds (the SDK default is 10 minutes, with 2 retries), so one hung call cannot stall a run for half an hour.
+These four are the first-live-run procedures from the pitfalls report. Read the A/A per-rule table before changing `min_pass_rate`, `max_drop` or the repeat count; read the retest before trusting a cached calibration, which freezes whichever verdict came first.
+
+The model defaults to `claude-haiku-5-5` and can be changed with `EVALGATE_MODEL` or `--model`; the thinking effort is the model's own unless `--effort` or `EVALGATE_EFFORT` sets it. A run that calls a model with no price in `evalgate.toml` stops instead of reporting its cost as zero (`--allow-unpriced` overrides that). The API client gives up on an attempt after 60 seconds (the SDK default is 10 minutes, with 2 retries), so one hung call cannot stall a run for half an hour.
 
 ## Command reference
 
@@ -124,6 +130,10 @@ evalgate calibrate      judge vs human labels, position-swap check, judge probes
 evalgate judge-calibrate  fit a rubric judge to your labels, cross-validate it, license it
 evalgate judge-grade    grade drafts with a calibrated rubric judge
 evalgate golden-diff    list golden cases removed, relabeled or edited against a base
+evalgate holdout        run a sealed holdout set and print only its aggregate pass rate
+evalgate judge-retest   grade every draft several times, uncached; count changed verdicts
+evalgate review-sheet   write a blind sheet of drafts (or failed golden cases) for a person
+evalgate review-score   score a filled-in sheet against the existing labels; --apply writes it
 evalgate charts         render the README charts from results files
 ```
 
@@ -137,6 +147,7 @@ Exit codes for every command: **0** success, **1** the gate blocked the change o
 | `--rules-config PATH` | `systems/rules.toml` | Rules file for `--system rules` |
 | `--recorded PATH` | | Predictions to replay for `--system recorded` |
 | `--prompt PATH`, `--model ID` | `prompts/classify.md`, `claude-haiku-5-5` | For `--system anthropic` |
+| `--effort {low,medium,high,xhigh,max}` | the model's own | Thinking effort for `--system anthropic`; part of the system's name, so of the cache key and the manifest |
 | `--golden PATH` | `data/golden.jsonl` | Labeled cases |
 | `--repeats N` | 1 | Runs per case |
 | `--workers N` | 1 | Parallel calls |
@@ -157,11 +168,11 @@ Exit codes for every command: **0** success, **1** the gate blocked the change o
 
 ### `grade-replies`
 
-`--judge {standin,heuristic,anthropic}` (`standin`), `--set PATH`, `--model ID` (judge model), `--system-model ID` (the model that wrote the drafts, for the self-preference check), `--allow-self-judging`, `--cache PATH`, `--report PATH`.
+`--judge {standin,heuristic,anthropic}` (`standin`), `--set PATH`, `--model ID` (judge model), `--effort LEVEL`, `--system-model ID` (the model that wrote the drafts, for the self-preference check), `--allow-self-judging`, `--cache PATH`, `--report PATH`.
 
 ### `calibrate`
 
-`--judge {heuristic,standin,rubric,anthropic}`, `--set PATH`, `--no-probes` (also spelled `--no-verbosity-probe`), `--workers N` (judge calls at once; same report as 1), `--cache PATH`, `--report PATH`. With `--judge rubric`, also `--spec` and `--calibration`.
+`--judge {heuristic,standin,rubric,anthropic}`, `--set PATH`, `--no-probes` (also spelled `--no-verbosity-probe`), `--workers N` (judge calls at once; same report as 1), `--model ID`, `--effort LEVEL`, `--cache PATH`, `--report PATH`. With `--judge rubric`, also `--spec` and `--calibration`.
 
 ### `judge-calibrate`
 
@@ -175,9 +186,25 @@ Exit codes for every command: **0** success, **1** the gate blocked the change o
 
 `--base PATH` (required, the golden set at the base revision), `--head PATH` (`data/golden.jsonl`), `--allow-changes`, `--report PATH`. Lists cases removed, relabeled (intent or order number) and text-edited against the base, and added cases. Exits 1 when an existing case was removed, relabeled or edited, unless `--allow-changes`; additions never block. `scripts/ci_gate.sh` runs it on every pull request.
 
+### `holdout`
+
+The system flags of `run`, plus `--set PATH` (`data/private/holdout.jsonl`), `--repeats`, `--workers`, `--timeout-s`. Prints one line: the pass rate with its n and interval, crashes, provider failures and cost. It writes no results file and names no case, because a holdout whose failing cases are visible gets tuned against one run at a time until it is just more training data [16]. Put 20 to 50 real, de-identified emails there in the golden-set format; `data/private/` is ignored by git.
+
+### `judge-retest`
+
+`--judge {heuristic,standin,anthropic}`, `--times N` (3), `--workers N`, `--set PATH`, `--model`, `--effort`, `--report PATH`. Grades every draft N times with no cache and lists the drafts whose verdict changed, with their share and interval: the judge's own flake rate, which a cached calibration hides for good.
+
+### `review-sheet` and `review-score`
+
+`review-sheet --out PATH` writes a CSV with the columns `id, email, draft, label, reason` for every draft no person has labeled: the `ai-unreviewed` rows of `data/calibration.jsonl` and all of `data/calibration_queue.jsonl`, shuffled with `--seed`. It never shows the existing label. With `--failing RESULTS...` it writes instead the golden cases any of those runs failed, with empty `intent`, `order_number` and `reason` columns, for a second reader (the Platinum audit [17]).
+
+`review-score --sheet PATH` reads the filled-in sheet and reports agreement with the existing labels (n, Wilson interval, Cohen's kappa) and every disagreement with the person's reason. For drafts, `--apply` writes the person's labels into the set: a reviewed row loses `labeled_by` and gains `reason`, and a queued pair moves into the set once both its drafts are labeled. Every applied label needs a reason. A golden sheet is only reported: a relabel goes through a pull request with the `golden-set-reviewed` label. Run `make readme` after applying.
+
+The tool cannot tell who filled in a sheet. Its value rests on a person doing it blind, before reading the existing labels.
+
 ### Cache
 
-`--cache PATH` on `run`, `grade-replies` and `calibrate` keeps every answer in one sqlite file. The key is the SHA-256 of the call's inputs and a namespace holding everything else that could change the answer: the system or judge name (with the model id), the hash of its prompt or config file, the evalgate version, and the hash of the adapter's source file. Change any of them and nothing old is served. Re-running an unchanged online baseline, or resuming a run after an error, then costs nothing for the inputs already answered, and stderr says how many calls the cache answered.
+`--cache PATH` on `run`, `grade-replies` and `calibrate` keeps every answer in one sqlite file. The key is the SHA-256 of the call's inputs and a namespace holding everything else that could change the answer: the system or judge name (with the model id and any `--effort`), the hash of its prompt or config file, the evalgate version, and the hash of the adapter's source file. Change any of them and nothing old is served. Re-running an unchanged online baseline, or resuming a run after an error, then costs nothing for the inputs already answered, and stderr says how many calls the cache answered.
 
 - **Repeats stay separate samples.** The n-th time an input is asked for in a run is its own key, so `--repeats 5` stores five answers and replays five, not one answer five times. A cached run is a replay of the runs that filled the cache, with their noise; it is not a new draw. For new draws, delete the file (`make clean` does).
 - **Failures are not frozen.** An exception is never stored, so a server error is retried next time. Nor is an answer that took longer than `--timeout-s`, since the run scored it as a timeout.
@@ -490,7 +517,7 @@ Judge probes (each draft altered in a known way and graded again):
 
 **Where those labels come from.** The first 30 drafts had only 4 failing drafts that pass the code checks, against the 15 per class the report asks for, so the interval on the true-negative rate ran from 0% to 49%. Pairs c16 to c27 add 12 more. Each pair is a golden-set email the set did not use yet, a good draft, and a bad draft that passes every code check but breaks the rubric in a way code cannot see: it ignores the customer's deadline or request, blames the customer, promises a reprint, refund or delivery before review in words the promise patterns miss, or ends on "we will look into it". With 16 such drafts the warning clears, and the code-only judge's true-negative rate on them is 0 of 16 (0% to 19%): code alone catches none of the errors a judge is there for.
 
-**Those 24 drafts were written and labeled by an AI assistant, not a person.** Each carries `"labeled_by": "ai-unreviewed"`. Until someone reads them and agrees with the labels (and deletes the field), the judge's rates on this set measure agreement with an AI's reading of the rubric, which is the thing a judge's calibration is supposed to check against a human. Review them before trusting a model judge's true-negative rate. Until then the report says so: it marks every rate as provisional and prints the rates on the human labels alone beside them, which on the code-passing drafts come back to 0 of 4 with the warning.
+**Those 24 drafts were written and labeled by an AI assistant, not a person.** Each carries `"labeled_by": "ai-unreviewed"`. Until someone reads them and agrees with the labels (and deletes the field), the judge's rates on this set measure agreement with an AI's reading of the rubric, which is the thing a judge's calibration is supposed to check against a human. Review them before trusting a model judge's true-negative rate: `evalgate review-sheet` writes them, shuffled and with no label shown, to a CSV a person fills in, and `review-score --apply` writes the person's labels back, each with its reason (see [the command reference](#review-sheet-and-review-score)). Until then the report says so: it marks every rate as provisional and prints the rates on the human labels alone beside them, which on the code-passing drafts come back to 0 of 4 with the warning.
 
 **Probes: the right answer follows from the change.** Each probe alters every draft in a way whose effect on the verdict is known in advance, so no new labels are needed (metamorphic testing applied to a grader):
 
@@ -754,9 +781,10 @@ src/evalgate/
     rubric.py            rubric judge: combine, fit, grouped CV, licence         (0.3)
     stats.py             Wilson interval, exact McNemar, sign-flip test, kappa
     gate.py              GatePolicy, paired comparison, the decision
-    calibration.py       judge-human agreement, TPR/TNR, position-swap check
+    calibration.py       judge-human agreement, TPR/TNR, position-swap check, retest
+    review.py            blind review: what to label, agreement, applying, golden audit (v2)
   ports.py               TaskSystem, Judge, FatalSystemError, InfraError
-  app.py                 run_eval, run_verify, run_calibration
+  app.py                 run_eval, run_verify, run_calibration, run_retest
   adapters/
     rules.py             keyword-rule system (systems/rules.toml)
     anthropic_llm.py     LLM system and judge; reports token usage; fatal errors
@@ -767,12 +795,13 @@ src/evalgate/
     manifest.py          run manifests with SHA-256 hashes                      (v2)
     rubric.py            rubric files, criterion scorers, RubricJudge, saved calibrations (0.3)
     cache.py             content-hash cache of predictions and verdicts (sqlite) (v2)
+    review_sheet.py      review sheets as CSV, and writing reviewed labels back (v2)
     jsonl.py             loading and saving with validation
     reporting.py         Markdown reports
     charts.py            README charts (matplotlib, optional)
   cli.py                 argument parsing and the composition root
 scripts/
-  aa_check.py            A/A check: how often the gate blocks an unchanged system
+  aa_check.py            A/A check: how often the gate blocks an unchanged system, per rule
   sync_readme.py         regenerates every number between BEGIN/END markers here
   ci_gate.sh             what the CI workflow runs
 ```
@@ -815,10 +844,12 @@ For a different task, the parts to replace are the label set and `Case` in `doma
 
 ## CI
 
-Two workflows run on GitHub Actions.
+Three workflows run on GitHub Actions.
 
 - **`ci.yml`** on every push and pull request, on Python 3.11 and 3.13: `ruff check`, `ruff format --check`, `mypy --strict`, and the full test suite with a 90% branch-coverage floor.
-- **`eval-gate.yml`** on every pull request. `scripts/ci_gate.sh` runs the candidate (the system config in the pull request), runs `verify` on it, re-runs the baseline from the **base commit's** system config over the **pull request's** golden set, reads the policy from the base commit, and applies the gate. Because both runs use the pull request's golden set, it also compares that set with the base commit's (`evalgate golden-diff`): a change that removes, relabels or rewrites a case blocks, since it could be editing away the cases it fails, until an eval owner adds the `golden-set-reviewed` label. Added cases are listed and never block. The report goes to the job summary and to one pull-request comment, which is updated in place on each push (it is found by a hidden marker at the top of the report).
+- **`eval-gate.yml`** on every pull request. `scripts/ci_gate.sh` runs the candidate (the system config in the pull request), runs `verify` on it, re-runs the baseline from the **base commit's** system config over the **pull request's** golden set, reads the policy from the base commit, and applies the gate. Because both runs use the pull request's golden set, it also compares that set with the base commit's (`evalgate golden-diff`): a change that removes, relabels or rewrites a case blocks, since it could be editing away the cases it fails, until an eval owner adds the `golden-set-reviewed` label. Added cases are listed and never block. Two notes go right under the verdict when they apply: the run attempt, when the check was re-run (with a system that samples, a pass on a later attempt is another draw, so re-running a red check until it passes is optional stopping [18]), and the harness files the pull request changed under `src/evalgate`, `scripts/ci_gate.sh`, `prompts`, `judges` or `pyproject.toml` (the verdict was then produced by the change's own grading code). The report goes to the job summary and to one pull-request comment, which is updated in place on each push (it is found by a hidden marker at the top of the report).
+
+- **`live-eval.yml`** on a weekly schedule and on demand, on `main` only: the golden set against the live model with 3 repeats and **no cache**, so a provider that changes a model's behaviour under the same id shows up, and the manifest records the model ids it reported. It reads `ANTHROPIC_API_KEY` from a `live-eval` environment (create it under Settings > Environments, ideally with a spend-limited key); without the key it says so and stops. It has never run: this repository has no key configured. No pull-request workflow can see the key, and a test checks that only this scheduled workflow references a secret.
 
 ```mermaid
 sequenceDiagram
@@ -857,7 +888,7 @@ The full plan, with what breaks first at each stage, is in [docs/SCALING.md](doc
 
 ## Tests and verification
 
-`make check` runs about 420 tests, reports branch coverage (about 99% at the time of writing) and enforces a 90% floor.
+`make check` runs about 480 tests, reports branch coverage (about 98% at the time of writing) and enforces a 90% floor.
 
 - **Unit tests** for every grader, statistic, category, cost rule, repeat rule and gate rule, including each new gate rule blocking and each one passing.
 - **Property tests** (Hypothesis) for invariants such as "the interval always brackets the point estimate" and "a change that only fixes cases is never blocked for regression".
@@ -866,10 +897,12 @@ The full plan, with what breaks first at each stage, is in [docs/SCALING.md](doc
 - **Rubric judge tests** (`tests/test_rubric.py`, `tests/test_rubric_adapter.py`): required criteria fail a draft whatever its score; costs move the threshold the right way; ties lean to the cheaper mistake; weight fitting beats written weights when it should; folds never split a group; unknowns cost the costlier mistake; every malformed rubric file is rejected with a clear message; an edited rubric refuses its old calibration; an unlicensed judge is refused; the committed calibration matches a fresh one.
 - **Bias tests** (`tests/test_bias.py`): each probe catches the judge it is built for (length-biased, length-penalizing, obeying a note in the draft, reading line breaks, not reading the email) and passes one that is not; model families are matched for every family in the PLE model list.
 - **Cache tests** (`tests/test_cache.py`): a second run makes no calls and replays every repeat as its own sample; a changed config or name misses; exceptions and late answers are not stored; parallel workers share the cache; `verify` has no cache flag.
-- **A/A tests** (`tests/test_aa_check.py`): identical groups are never blocked; a drifting system is blocked only in the direction of the drop.
+- **A/A tests** (`tests/test_aa_check.py`): identical groups are never blocked; a drifting system is blocked only in the direction of the drop; every reason the gate writes is traced to its rule, and a test checks the rule phrases against the gate's source.
+- **Review tests** (`tests/test_review.py`): the sheet hides every existing label; agreement, disagreements and missing reasons are counted; applying replaces unreviewed labels, needs a reason for each, and moves a queued pair only once both drafts are labeled; the golden audit lists each field a second reader reads differently.
+- **Live-procedure tests**: the judge retest counts a judge that alternates as unstable and a deterministic one as stable; the holdout prints one aggregate line, names no case and writes no file; `--effort` reaches the request, the cache key and the manifest.
 - **Verify tests**: a hand-edited verdict, changed labels, unknown and missing cases, a changed golden set and a changed system are each caught; the sample is reproducible from its seed.
 - **End-to-end tests** run the real CLI over the committed data for every command and demo, including byte-identical repeated runs and replay.
-- **A simulated pull request.** `tests/test_cli.py` builds a scratch git repository, applies the broken change, runs the same script the workflow runs, and asserts exit code 1. A second test loosens the threshold in the same change and asserts the gate still blocks.
+- **A simulated pull request.** `tests/test_cli.py` builds a scratch git repository, applies the broken change, runs the same script the workflow runs, and asserts exit code 1. A second test loosens the threshold in the same change and asserts the gate still blocks. Others check the run-attempt and harness-changed notes.
 - **Data integrity tests** check label balance, that every expected order number appears in its email, that the judge prompts contain the rubric word for word, that no contact details or key-shaped strings are committed, and that this README matches the code.
 - **Adapter tests** pin the request the LLM adapters send, how they handle malformed output, that token usage is reported even for unusable output, which errors are fatal, and that rate limits, server errors and replies cut off at `max_tokens` are provider failures while a refusal is the model's answer, using a fake client.
 
@@ -880,15 +913,15 @@ Method choices and the sources behind them are in [docs/METHODS.md](docs/METHODS
 - **Synthetic data, simulated noise, placeholder demo prices.** Real customer email is messier: threads, signatures, typos, two requests in one message, other languages. Expect every number to fall on real data. The flakiness and cost demos show the gate's arithmetic, not the behavior of any model.
 - **Independent noise in the simulation.** The fault injector draws each run independently, which is the best case for majority voting. Real model errors are often correlated across runs.
 - **One labeler.** The labels on the golden set and on pairs c01 to c15 were assigned by one person with no second opinion, so there is no measure of human-human agreement, which is the ceiling for any judge.
-- **Unreviewed labels on 24 drafts.** Pairs c16 to c27 were written and labeled by an AI assistant to give the judge's true-negative rate enough failing drafts (16 against the 15 asked for). They are marked `ai-unreviewed` and need a person's review before they count as human labels.
-- **The A/A check is small.** Twelve pairs from four groups of one simulated system bound the false-block rate loosely. Run it on your own system with more runs.
+- **Unreviewed labels on 24 drafts, and 66 more waiting.** Pairs c16 to c27 were written and labeled by an AI assistant to give the judge's true-negative rate enough failing drafts (16 against the 15 asked for). They are marked `ai-unreviewed` and need a person's review before they count as human labels. Another 33 AI-written pairs (q01 to q33, one for each golden email the set did not use) sit in `data/calibration_queue.jsonl` and count in no rate until a person labels them with `review-sheet` and `review-score --apply`. Labeled, they would bring the code-passing failing drafts from 16 to 49.
+- **The A/A check is small.** Twelve pairs from four groups of one simulated system bound the false-block rate loosely. Run it on your own system with more runs (`make aa-check-online` for the live model).
 - **Small n.** Sixty cases supports "it got much worse" and not "it got 3 points better".
 - **The stand-in judges are weak on purpose.** They make the pipeline run offline. Section 6 lists the drafts the keyword stand-in gets wrong.
 - **LLM adapters are untested against a live API.** The request shape follows the current structured-output documentation [7], and the first online run is the real test.
-- **Timeouts abandon threads; they do not kill them.** A system that hangs forever on many cases will accumulate background threads until the process exits. For a hung remote call, set a client-side timeout in the adapter as well.
+- **Timeouts abandon threads; they do not kill them.** A system that hangs forever on many cases will accumulate background threads until the process exits. The Anthropic client has its own 60-second timeout for that reason; a system you plug in needs one too.
 - **Self-preference is checked by name.** The family table matches model ids by pattern. A fine-tune or a proxy with an opaque id is not recognized, and the check then says nothing.
-- **The harness itself comes from the pull request.** The policy, baseline config and the reference golden set are read from the base commit, but the grading code is not, so a pull request could also edit `ci_gate.sh` or the diff itself. The `golden-set-reviewed` label is a visible sign-off, not a hard control: anyone with write access can add it. For a repository that accepts outside contributions, run the harness from the base commit and protect `data/` and `evalgate.toml` with CODEOWNERS and required reviews.
-- **Workflows are untested in this repository.** They are adapted from v1, where both ran on GitHub, with the checkout step simplified because this repository uses the standard SHA-1 object format.
+- **The harness itself comes from the pull request.** The policy, baseline config and the reference golden set are read from the base commit, but the grading code is not, so a pull request could also edit `ci_gate.sh` or the diff itself. The report says so when it happens, but a warning is not a control. The `golden-set-reviewed` label is a visible sign-off, not a hard control: anyone with write access can add it. For a repository that accepts outside contributions, run the harness from the base commit and protect `data/` and `evalgate.toml` with CODEOWNERS and required reviews.
+- **The live workflow has never run.** `ci.yml` and `eval-gate.yml` run on every pull request here; `live-eval.yml` needs a key this repository does not have.
 - **Emails are untrusted input.** The prompts tell the model to treat the email as data, and the judge's tags carry a per-call random suffix. The injection probe tests the judge with one fixed note; no prompt-injection cases are in the golden set for the system under test yet.
 - **Exact-match grading only.** An intent taxonomy with overlapping labels will need partial credit or a confusion-weighted score.
 
@@ -911,6 +944,9 @@ Retrieved 2026-12-14 to 2026-12-21. Each claim in this README and in `docs/` tha
 13. Connor, R. J. "Sample Size for Testing Differences in Proportions for the Paired-Sample Design." *Biometrics* 43(1), 207-211, 1987. (cited from standard references; not re-opened)
 14. Fisher, R. A. *The Design of Experiments.* Oliver and Boyd, 1935. (the randomization test on paired differences; cited from standard references; not re-opened. The implementation is checked against SciPy's exact permutation test in `tests/test_stats_reference.py`)
 15. Landis, J. R., Koch, G. G. "The Measurement of Observer Agreement for Categorical Data." *Biometrics* 33(1), 159-174, 1977. https://doi.org/10.2307/2529310
+16. Dwork et al. 2015, the reusable holdout; Google Research summary at https://research.google/blog/the-reusable-holdout-preserving-validity-in-adaptive-data-analysis/ (cited through `reports/Eval and gate pitfalls.md`; not re-opened for this change)
+17. Vendrow et al. 2025, the "Platinum" benchmarks paper. arXiv:2502.03461. https://arxiv.org/abs/2502.03461 (cited through the pitfalls report; not re-opened)
+18. Todd et al. 2001, on interim analyses, *British Journal of Clinical Pharmacology*. https://bpspubs.onlinelibrary.wiley.com/doi/10.1046/j.1365-2125.2001.01382.x (cited through the pitfalls report; not re-opened)
 
 Further sources for the statistics (Wilson 1927, McNemar 1947, Cohen 1960) are listed in [docs/METHODS.md](docs/METHODS.md).
 

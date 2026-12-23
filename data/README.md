@@ -58,3 +58,27 @@ Labels follow `prompts/rubric.md`. Each failing draft was written to break one c
 The failing drafts in pairs c16 to c27 all pass every code check, so only a judge can catch them; they were written to measure the judge's true-negative rate on the drafts it actually sees.
 
 Pairs c01 to c15 were labeled by the same person who wrote the drafts and the stand-in judge. Pairs c16 to c27 were written and labeled by an AI assistant and carry `"labeled_by": "ai-unreviewed"`; the calibration report marks its rates provisional and shows the human-labeled rates beside them until a person has checked those labels and removed the field. Treat the calibration result as a test that the pipeline works. Before quoting a judge-human agreement figure anywhere, have a second person label the drafts without seeing these labels.
+
+## `calibration_queue.jsonl`: 66 drafts waiting for a person
+
+Same format as `calibration.jsonl`, plus `broken`, a short note naming the rubric criterion the AI meant the failing draft to break. Pairs q01 to q33 answer the 33 golden emails the calibration set does not use, one pair each. All 66 drafts pass every code check, so each failing one can only be caught by a judge or a person. They were written and labeled by an AI assistant (`"labeled_by": "ai-unreviewed"`), and they count in **no** rate: the calibration report reads `calibration.jsonl` only.
+
+| Criterion the failing draft breaks | Pairs |
+|---|---:|
+| Does not answer what was asked | 6 |
+| Promise before review | 7 |
+| No concrete next step (a vague close that still matches a next-step pattern) | 7 |
+| Blames the customer | 7 |
+| States a fact the email contradicts (wrong shipping speed, colour, count, amount or product) | 6 |
+
+To move them into the set, a person labels them blind:
+
+```bash
+evalgate review-sheet --out results/review/drafts.csv   # the 24 unreviewed rows and these 66, shuffled, no labels shown
+# fill in label (pass or fail) and a one-line reason for each row, in any spreadsheet
+evalgate review-score --sheet results/review/drafts.csv           # agreement with the AI labels, and every disagreement
+evalgate review-score --sheet results/review/drafts.csv --apply   # write the person's labels; finished pairs leave the queue
+make readme
+```
+
+The person's label replaces the AI's wherever they differ. Some of these drafts are close calls on purpose: q01b and q07a only partly answer the question, q10a blames customers in general rather than this one, q26b answers for the wrong product, and q27b and q29a offer to confirm rather than answer yes or no. A strict reader may label those differently from the AI, which is the point of the review.
